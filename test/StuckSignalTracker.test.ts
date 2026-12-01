@@ -170,6 +170,36 @@ test("S20: 消えてから3分を過ぎた再出現は、新しい発生にな�
   assert.equal(tracker.snapshot(250 * S)[0].score, 0);
 });
 
+for (const resolved of [false, true]) {
+  test(`再評価タイマーが遅れても、期限切れの${resolved ? "墓標" : "消滅候補"}を復元しない`, () => {
+    const tracker = new StuckSignalTracker();
+    tracker.noteDiagnostics(DOC, [error(10)], 0);
+    const id = tracker.snapshot(0)[0].topicId;
+    tracker.noteDiagnostics(DOC, [], 10 * S);
+    if (resolved) tracker.evaluate(71 * S, FOCUSED);
+    const now = 10 * S + STUCK_HEURISTICS.recurrenceWindowMs;
+    const events = tracker.noteDiagnostics(DOC, [error(10)], now);
+    assert.ok(events.every(event => event.type !== "reopened"));
+    assert.notEqual(tracker.snapshot(now)[0].topicId, id);
+    assert.equal(tracker.snapshot(now)[0].score, 0);
+    assert.ok(!tracker.getKnownTopicKeys().includes(JSON.stringify([DOC, id])));
+  });
+}
+
+test("診断更新がなくても、タイマーで解決した墓標は上限以内に保つ", () => {
+  const tracker = new StuckSignalTracker();
+  const limit = STUCK_HEURISTICS.maxTombstonesPerDocument;
+  const first = Array.from({ length: limit }, (_, i) => error(i * 10));
+  const second = Array.from({ length: limit }, (_, i) => error(1000 + i * 10));
+  tracker.noteDiagnostics(DOC, first, 0);
+  tracker.noteDiagnostics(DOC, [], 10 * S);
+  tracker.evaluate(71 * S, FOCUSED);
+  tracker.noteDiagnostics(DOC, second, 72 * S);
+  tracker.noteDiagnostics(DOC, [], 73 * S);
+  tracker.evaluate(134 * S, FOCUSED);
+  assert.equal(tracker.getKnownTopicKeys().length, limit);
+});
+
 test("診断が上限を超えても、追跡中の発生は入れ替えない（同じ一覧を繰り返し受け取っても ID と持続時間を保つ）", () => {
   const tracker = new StuckSignalTracker();
   const limit = STUCK_HEURISTICS.maxOccurrencesPerDocument;

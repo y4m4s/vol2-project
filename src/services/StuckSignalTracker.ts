@@ -219,7 +219,8 @@ export class StuckSignalTracker {
   /** 文書の診断の一覧（その時点のすべて）。既存の発生へ対応付け、再発・消滅を判定する。 */
   public noteDiagnostics(documentKey: string, diagnostics: readonly StuckDiagnosticInput[], now: number): StuckEvent[] {
     const doc = this.document(documentKey);
-    const events: StuckEvent[] = [];
+    // スリープなどで評価タイマーが遅れても、対応付けより先に期限を反映する。
+    const events = this.resolveMissing(documentKey, doc, now);
     const incoming = diagnostics.filter((item) => item.severity === "error");
     const candidates: { index: number; occurrence: Occurrence; tombstone?: Tombstone; distance: number }[] = [];
     incoming.forEach((diagnostic, index) => {
@@ -311,6 +312,7 @@ export class StuckSignalTracker {
     const events: StuckEvent[] = [];
     this.assessments.clear();
     for (const [documentKey, doc] of this.documents) {
+      events.push(...this.resolveMissing(documentKey, doc, now));
       this.pruneChurn(doc, now);
       doc.questions = doc.questions.filter((item) => now - item.at <= this.heuristics.questionWindowMs);
       const churnPoints = (startLine: number, endLine: number): number => this.churnPointsFor(doc, startLine, endLine);
@@ -318,14 +320,6 @@ export class StuckSignalTracker {
       const idle = this.isIdle(documentKey, now, environment);
 
       for (const occurrence of [...doc.occurrences.values()]) {
-        if (occurrence.missingSince !== undefined && now - occurrence.missingSince >= this.heuristics.resolveAfterMs) {
-          doc.occurrences.delete(occurrence.id);
-          doc.tombstones.push({ occurrence, missingSince: occurrence.missingSince });
-          events.push({ type: "resolved", documentKey, topicId: occurrence.id, code: occurrence.code,
-            durationMs: occurrence.missingSince - occurrence.firstSeenAt, lastState: occurrence.state });
-          occurrence.state = "Calm";
-          continue;
-        }
         if (occurrence.missingSince !== undefined) continue;
         if (!occurrence.persistentAwarded && now - occurrence.firstSeenAt >= this.heuristics.persistentAfterMs &&
           occurrence.nearbyEdits >= this.heuristics.persistentMinEditsNearby) {
@@ -355,7 +349,6 @@ export class StuckSignalTracker {
           occurrence.state = next;
         }
       }
-      doc.tombstones = doc.tombstones.filter((tombstone) => now - tombstone.missingSince < this.heuristics.recurrenceWindowMs);
 
       // 診断を伴わない編集の往復（領域の論題）。群は C と D しかないので、両方そろわないと Struggling にならない。
       for (const bucket of new Set([...doc.churn.keys(), ...doc.regionStates.keys()])) {
@@ -465,6 +458,22 @@ export class StuckSignalTracker {
     if (doc.tombstones.length > this.heuristics.maxTombstonesPerDocument) {
       doc.tombstones = doc.tombstones.slice(-this.heuristics.maxTombstonesPerDocument);
     }
+  }
+
+  /** 診断通知とタイマー評価のどちらでも、解決・墓標の期限と件数上限を適用する。 */
+  private resolveMissing(documentKey: string, doc: DocumentState, now: number): StuckEvent[] {
+    const events: StuckEvent[] = [];
+    for (const occurrence of doc.occurrences.values()) {
+      if (occurrence.missingSince === undefined || now - occurrence.missingSince < this.heuristics.resolveAfterMs) continue;
+      doc.occurrences.delete(occurrence.id);
+      doc.tombstones.push({ occurrence, missingSince: occurrence.missingSince });
+      events.push({ type: "resolved", documentKey, topicId: occurrence.id, code: occurrence.code,
+        durationMs: occurrence.missingSince - occurrence.firstSeenAt, lastState: occurrence.state });
+      occurrence.state = "Calm";
+    }
+    doc.tombstones = doc.tombstones.filter(tombstone => now - tombstone.missingSince < this.heuristics.recurrenceWindowMs);
+    this.trimOccurrences(doc);
+    return events;
   }
 
   private pruneChurn(doc: DocumentState, now: number): void {
