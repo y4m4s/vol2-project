@@ -82,7 +82,8 @@ export interface RoutingCandidate {
   tokenLimit: number;
   maxInputTokens: number;
   costUsd?: number;
-  verifiedLocal?: boolean;
+  /** 会話の送信区分（conversationTransmission の要求）を満たす接続先か。localOnly の判定に使う */
+  meetsLocalRequirement?: boolean;
 }
 
 export type RoutingCandidateExclusionReason =
@@ -131,7 +132,7 @@ export function evaluateRoutingCandidateEligibility(
   const exclusionReasons: RoutingCandidateExclusionReason[] = [];
   if (!candidate.available) exclusionReasons.push("unavailable");
   if (candidate.maxInputTokens < estimatedInputTokens) exclusionReasons.push("contextLimit");
-  if (localOnly && candidate.verifiedLocal !== true) exclusionReasons.push("localOnly");
+  if (localOnly && candidate.meetsLocalRequirement !== true) exclusionReasons.push("localOnly");
   if (settings.mode !== "manual" && !settings.allowedProviderIds.includes(candidate.providerId)) exclusionReasons.push("notAllowed");
   if (near(candidate.usedTokens, candidate.tokenLimit)) exclusionReasons.push("providerTokenLimit");
   if (near(candidate.usedTokens, settings.dailyProviderTokenSoftLimits[candidate.providerId] ?? 0)) exclusionReasons.push("providerSoftLimit");
@@ -148,7 +149,7 @@ export function decideProviderRoute(
   estimatedInputTokens: number, localOnly = false, pinned = false
 ): ProviderRoute {
   const eligible = (c: RoutingCandidate): boolean => c.available && c.maxInputTokens >= estimatedInputTokens &&
-    (!localOnly || c.verifiedLocal === true) && (settings.mode === "manual" || settings.allowedProviderIds.includes(c.providerId));
+    (!localOnly || c.meetsLocalRequirement === true) && (settings.mode === "manual" || settings.allowedProviderIds.includes(c.providerId));
   const underBudgetIds = new Set(eligibleRoutingCandidates(settings, candidates, estimatedInputTokens, localOnly).map(c => c.providerId));
   const underBudget = (c: RoutingCandidate): boolean => underBudgetIds.has(c.providerId);
   const active = candidates.find(c => c.providerId === current);

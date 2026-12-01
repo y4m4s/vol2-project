@@ -1,4 +1,5 @@
 import type { ReferenceContextView, ReferenceExcerpt, ReferenceProvenance } from "./referenceContext";
+import type { LearningProfile } from "./learningProfile";
 
 export type ConnectionState =
   | "disconnected"
@@ -73,13 +74,15 @@ export type SlashCommandScope = "standard" | "deep";
 
 export type ProjectContextScope = "project-lite" | "project" | "deep";
 
-export type AdviceTriggerReason = "text_edit" | "selection_change" | "editor_change" | "diagnostics_change";
+export type AdviceTriggerReason = "text_edit" | "selection_change" | "editor_change" | "diagnostics_change" | "stuck_reevaluation";
 
 export type AutomaticGuidanceFocus = "continue" | "review" | "explain" | "overview" | "none";
 
 export interface AutomaticTriggerSignal {
   reason: AdviceTriggerReason;
   occurredAt: number;
+  /** ローカルの再判定予約用。通常の操作には付けない */
+  topicKey?: string;
 }
 
 export interface AutomaticEditObservation {
@@ -110,6 +113,12 @@ export interface AutomaticGuidanceObservation {
   diagnostics?: AutomaticDiagnosticsObservation;
   previousFocus?: AutomaticGuidanceFocus;
   overviewAlreadyShown?: boolean;
+  struggle?: {
+    level: "likely";
+    signals: string[];
+    topic: { kind: "diagnostic" | "region"; lineStart: number; lineEnd: number; code?: string };
+    durationSec: number;
+  };
 }
 
 export type NavigatorScreen =
@@ -147,6 +156,7 @@ export type GoodFeedbackReason =
   | "concrete"
   | "well_structured"
   | "right_depth"
+  | "comparison_helpful"
   | "guided_thinking"
   | "other";
 
@@ -154,6 +164,7 @@ export type BadFeedbackReason =
   | "too_long"
   | "off_topic"
   | "gives_answer"
+  | "comparison_unhelpful"
   | "too_vague"
   | "other";
 
@@ -185,6 +196,7 @@ export type ContextCategoryKey =
   | "feedback"
   | "additionalContext"
   | "referenceDocuments"
+  | "learningProfile"
   | "conversationHistory";
 
 export interface DiagnosticSummary {
@@ -442,6 +454,7 @@ export interface AutoAdviceState {
 }
 
 export interface KnowledgeListItem {
+  localOnly?: boolean;
   id: string;
   title: string;
   summary: string;
@@ -528,8 +541,17 @@ export interface NavigatorViewModel {
   conversationHistory: ConversationEntry[];
   pendingFeedbackEntryId?: string;
   pendingFeedbackRating?: FeedbackRating;
+  pendingFeedbackHasComparison?: boolean;
   currentRequestPlan: RequestPlanSnapshot;
   settings: NavigatorSettings;
+  /** 学習プロファイル（globalState）。設定画面の「学習プロファイル」で編集する */
+  learningProfile?: LearningProfile;
+  learningHistory?: { reactions: number; resolved: number; totalDurationSec: number;
+    /** 苦手分野（2回以上解決した診断コード。最大5件） */
+    weakAreas: { code: string; count: number; averageDurationSec: number }[] };
+  /** 回答の後に出す比較の提案（suggest モード）。提案元の文書を開いているときだけ設定される */
+  /** kind が "consultation" のときは、つまずいたときの相談の提案（比較ではない） */
+  learningSuggestion?: { id: string; label: string; canDismissConcept?: boolean; kind?: "comparison" | "consultation" };
   knowledgeItems: KnowledgeListItem[];
   selectedKnowledge?: KnowledgeDetailViewData;
   savedKnowledgeSourceIds: string[];

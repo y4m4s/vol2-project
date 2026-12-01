@@ -47,8 +47,9 @@ export class ConversationCoordinator {
   }
 
   public async restore(): Promise<void> {
-    await this.reconcileFeedbackWithConversationHistory();
-    await this.enforceRetentionLimit();
+    await this.cleanupFeedback();
+    // 古い会話の整理に失敗しても起動は止めない（整理は巻き戻され、次の会話の保存時に再び行う）。
+    await this.enforceRetentionLimit().catch(error => console.error("Failed to prune old conversations during startup", error));
     const existingStream = this.resolveInitialStream();
     if (!existingStream) {
       this.host.activateContextSources?.([]);
@@ -94,20 +95,14 @@ export class ConversationCoordinator {
       return;
     }
 
-    let feedbackCleanupFailed = false;
-    try {
-      await this.feedbackStore.deleteByConversationEntryIds(deletingRecord?.entries.map((entry) => entry.id) ?? []);
-    } catch (error) {
-      feedbackCleanupFailed = true;
-      console.error("Failed to delete feedback associated with conversation", error);
-    }
+    const feedbackCleanupFailed = !await this.cleanupFeedback(deletingRecord?.entries.map(entry => entry.id) ?? []);
 
     if (deletingActiveStream) this.guidanceContexts.clear();
     if (deletingActiveStream) this.host.activateContextSources?.([]);
     this.host.patchSession({
       conversationStreams: this.store.list(),
       statusMessage: feedbackCleanupFailed
-        ? { kind: "warning", text: "履歴は削除しましたが、関連する評価データの削除に失敗しました。" }
+        ? { kind: "warning", text: "履歴は削除しましたが、関連する評価データの削除に失敗しました。次回起動時などに再試行します。" }
         : undefined,
       ...(deletingActiveStream
         ? {
@@ -127,14 +122,9 @@ export class ConversationCoordinator {
     const state = this.host.getState();
     if (state.requestState !== "idle") return;
 
+    const deletingEntryIds = this.store.listEntryIds();
     await this.store.deleteAllStreams();
-    let feedbackCleanupFailed = false;
-    try {
-      await this.feedbackStore.deleteAll();
-    } catch (error) {
-      feedbackCleanupFailed = true;
-      console.error("Failed to delete feedback associated with all conversations", error);
-    }
+    const feedbackCleanupFailed = !await this.cleanupFeedback(deletingEntryIds);
 
     this.guidanceContexts.clear();
     this.host.resetAutomaticFingerprint();
@@ -151,7 +141,7 @@ export class ConversationCoordinator {
       screenHistory: state.screenHistory.filter((screen) => screen !== "conversation" && screen !== "advice_detail" && screen !== "feedback_form"),
       screen: state.screen === "history" ? "history" : this.host.resolveHomeScreen(),
       statusMessage: feedbackCleanupFailed
-        ? { kind: "warning", text: "相談履歴は削除しましたが、関連する評価データの削除に失敗しました。" }
+        ? { kind: "warning", text: "相談履歴は削除しましたが、関連する評価データの削除に失敗しました。次回起動時などに再試行します。" }
         : { kind: "info", text: "相談履歴と関連する評価データをすべて削除しました。" }
     });
   }
@@ -200,6 +190,7 @@ export class ConversationCoordinator {
       saved = await this.store.saveStream({ ...latestRecord, title: recordToSave.title });
     }
     await this.enforceRetentionLimit();
+    void this.cleanupFeedback();
     const latestState = this.host.getState();
     this.host.patchSession({
       activeConversationStreamId: saved.id,
@@ -249,23 +240,19 @@ export class ConversationCoordinator {
     for (const entryId of removed.entryIds) {
       this.guidanceContexts.delete(entryId);
     }
-    try {
-      await this.feedbackStore.deleteByConversationEntryIds(removed.entryIds);
-    } catch (error) {
-      console.error("Failed to delete feedback for expired conversation history", error);
-    }
+    await this.cleanupFeedback(removed.entryIds);
   }
 
-  private async reconcileFeedbackWithConversationHistory(): Promise<void> {
-    const retainedEntryIds = new Set(this.store.listEntryIds());
-    const orphanedEntryIds = this.feedbackStore
-      .listConversationEntryIds()
-      .filter((entryId) => !retainedEntryIds.has(entryId));
-    if (orphanedEntryIds.length === 0) return;
+  private async cleanupFeedback(entryIds: readonly string[] = []): Promise<boolean> {
+    const ids = [...new Set([...entryIds, ...(this.store.listPendingFeedbackDeletionIds?.() ?? [])])];
+    if (!ids.length) return true;
     try {
-      await this.feedbackStore.deleteByConversationEntryIds(orphanedEntryIds);
+      await this.feedbackStore.deleteByConversationEntryIds(ids);
+      await this.store.acknowledgeFeedbackDeletions?.(ids);
+      return true;
     } catch (error) {
-      console.error("Failed to reconcile feedback with conversation history", error);
+      console.error("Failed to delete conversation feedback; queued for retry", error);
+      return false;
     }
   }
 

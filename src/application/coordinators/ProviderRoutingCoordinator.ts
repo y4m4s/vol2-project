@@ -9,7 +9,7 @@ import type {
 } from "../../shared/types";
 import type { ConversationStore } from "../../services/ConversationStore";
 import type { ConnectionService } from "../../services/ConnectionService";
-import { isVerifiedReferenceLocalModel } from "../../shared/referenceContext";
+import { conversationDestination, conversationRequirement, satisfiesRequirement } from "../../shared/conversationTransmission";
 import type { UsageMeter } from "../../services/UsageMeter";
 import type { ProviderEvaluationStore } from "../../services/ProviderEvaluationStore";
 import { deriveModelProfile } from "../../services/ModelProfile";
@@ -102,7 +102,7 @@ export class ProviderRoutingCoordinator {
     if (preference?.mode) routing.mode = preference.mode;
     const oneShot = stream ? this.once.get(stream) : undefined;
     if (routing.mode === "manual" && !oneShot && !preference?.providerId) {
-      if (referenceLocalOnly && !isVerifiedReferenceLocalModel(this.connection.getConnectedModel())) {
+      if (referenceLocalOnly && !conversationDestination(this.connection.getConnectedModel()).verifiedLocal) {
         return { ok: false, taskProfile, reason: "ローカル限定の参照資料を使った会話です。ローカルLLMへ接続するか、新しい会話で相談してください。" };
       }
       const connected = this.connection.getState() === "connected";
@@ -124,6 +124,8 @@ export class ProviderRoutingCoordinator {
     }
     const current = this.connection.getProviderId();
     const models = this.connection.getTestedModels(settings);
+    // 送信可否は会話メモリ・ナレッジと同じ判定を使う（ローカルLLMの会話はLAN上のローカルLLMへも可、参照資料はこのPC上だけ）。
+    const requirement = conversationRequirement(history, referenceLocalOnly);
     const candidates = PROVIDER_IDS.map(providerId => {
       const model = models.find(m => m.providerId === providerId);
       const usage = this.usage.getToday(providerId);
@@ -133,10 +135,9 @@ export class ProviderRoutingCoordinator {
         tokenLimit: settings.dailyTokenLimit,
         maxInputTokens: model ? deriveModelProfile(model.profileSource).contextBudget : 0,
         costUsd: usage.requestCount === 0 ? 0 : this.usage.getRecordedCostUsd(providerId),
-        verifiedLocal: isVerifiedReferenceLocalModel(model) };
+        meetsLocalRequirement: satisfiesRequirement(conversationDestination(model), requirement) };
     });
-    const localOnly = referenceLocalOnly || history.some(e => e.transmissionClass === "localOnly" ||
-      (!e.transmissionClass && (e.providerId === "ollama" || e.providerId === "lmStudio")));
+    const localOnly = requirement !== "any";
     const requiredHistoryChars = history.length ? JSON.stringify(history.filter(e => e.role === "user").map(e => ({ id: e.id, role: e.role, text: e.text }))).length + 250 : 0;
     const estimated = Math.max(Math.ceil(question.length / 3) + 2000, Math.ceil(requiredHistoryChars / (3 * 0.35)) + 2000);
     const pinned = oneShot ?? (stream ? this.pins.get(stream) : undefined) ?? preference?.providerId;
@@ -180,7 +181,7 @@ export class ProviderRoutingCoordinator {
         maxInputTokens: candidate.maxInputTokens,
         usedTokens: candidate.usedTokens,
         tokenLimit: candidate.tokenLimit,
-        verifiedLocal: candidate.verifiedLocal
+        meetsLocalRequirement: candidate.meetsLocalRequirement
       };
     });
     this.diagnostic({

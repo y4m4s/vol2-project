@@ -1,8 +1,12 @@
-import { type ReactNode, useEffect, useId, useState } from "react";
+import { ConfirmDeleteButton } from "../webview/components/ConfirmDeleteButton";
+import { useEffect, useState } from "react";
 import { PageHeader, PageTitleWithIcon } from "../webview/components/BackHeader";
 import { ProviderLogo } from "../webview/components/ProviderLogo";
 import { RoutingSettings } from "../webview/components/RoutingSettings";
 import { AutoModeIcon } from "../webview/components/AutoModeIcon";
+import { LearningProfileSettings, type LearningProfileDraft } from "../webview/components/LearningProfileSettings";
+import { SettingTitle } from "../webview/components/SettingTitle";
+import { DEFAULT_LEARNING_PROFILE } from "../../shared/learningProfile";
 import { applyRoutingModeSelection, normalizeRoutingSettings, PROVIDER_LABELS, routingConnectionProviderIds } from "../../shared/providerRouting";
 import { useApp } from "../webview/state/AppContext";
 import { useAutoResizeTextarea } from "../webview/hooks/useAutoResizeTextarea";
@@ -70,6 +74,11 @@ export function S06Settings() {
   const [dailyTokenLimit, setDailyTokenLimit] = useState(savedDailyTokenLimit);
   const [excludeGlobs, setExcludeGlobs] = useState(savedExcludeGlobs);
   const excludeTextareaRef = useAutoResizeTextarea(excludeGlobs);
+  // 学習プロファイルは別の保存先（globalState）なので、設定とは別に変更を追跡して保存する。
+  const savedLearningProfile = JSON.stringify(toLearningProfileDraft(viewModel?.learningProfile));
+  const [learningProfile, setLearningProfile] = useState<LearningProfileDraft>(() => JSON.parse(savedLearningProfile));
+  useEffect(() => { setLearningProfile(JSON.parse(savedLearningProfile)); }, [savedLearningProfile]);
+  const hasLearningProfileChanges = JSON.stringify(learningProfile) !== savedLearningProfile;
   const providerSettingsIds = routing.mode === "automatic"
     ? routingConnectionProviderIds(routing)
     : [providerId];
@@ -129,7 +138,7 @@ export function S06Settings() {
     ...(lmStudioModelOptions.length > 0 ? ["lmStudio" as const] : []),
     ...(ollamaModelOptions.length > 0 ? ["ollama" as const] : [])
   ];
-  const hasPendingChanges =
+  const hasSettingsChanges =
     JSON.stringify(routing) !== savedRouting ||
     ollamaBaseUrl !== savedOllamaBaseUrl || ollamaModelKey !== savedOllamaModelKey ||
     providerId !== savedProviderId ||
@@ -142,11 +151,17 @@ export function S06Settings() {
     requestIntervalSec !== savedRequestIntervalSec ||
     dailyTokenLimit !== savedDailyTokenLimit ||
     normalizeExcludeGlobs(excludeGlobs) !== normalizeExcludeGlobs(savedExcludeGlobs);
+  const hasPendingChanges = hasSettingsChanges || hasLearningProfileChanges;
   const stopBlockedByPendingChanges =
-    hasPendingChanges && savedProviderId === "lmStudio" && lmStudioServer.canStop;
+    hasSettingsChanges && savedProviderId === "lmStudio" && lmStudioServer.canStop;
   const lmStudioServerRunning = lmStudioServer.state === "running";
 
   function handleSave() {
+    if (hasLearningProfileChanges) {
+      send({ type: "saveLearningProfile", profile: learningProfile });
+    }
+    // 学習プロファイルだけを変えたときは、接続の再確認を伴う設定保存を送らない。
+    if (!hasSettingsChanges) return;
     send({
       type: "saveSettings",
       payload: {
@@ -168,6 +183,7 @@ export function S06Settings() {
   }
 
   function handleRevertDraft() {
+    setLearningProfile(JSON.parse(savedLearningProfile));
     setRouting(normalizeRoutingSettings(JSON.parse(savedRouting)));
     setProviderId(savedProviderId);
     setDefaultMode(savedDefaultMode);
@@ -535,6 +551,30 @@ export function S06Settings() {
       </div>
 
       <div className="settings-section">
+        <span className="material-symbols-outlined" aria-hidden="true">account_circle</span> 学習プロファイル
+      </div>
+
+      {viewModel?.learningHistory && <div className="setting-item">
+        <div className="setting-desc">学習支援の履歴: 比較への反応 {viewModel.learningHistory.reactions}件・解決したつまずき {viewModel.learningHistory.resolved}件（発生から解消までの経過時間: 合計 {Math.round(viewModel.learningHistory.totalDurationSec / 60)}分）</div>
+        {viewModel.learningHistory.weakAreas.length > 0 && <div className="setting-desc">
+          繰り返し発生した診断（2回以上解消）: {viewModel.learningHistory.weakAreas
+            .map(area => `${area.code} ${area.count}回・平均${formatLearningDuration(area.averageDurationSec)}`).join(" / ")}
+        </div>}
+        <div className="setting-desc">経過時間には放置・中断を含みます。診断コードは発生元が異なっても合算され、習熟度や支援の効果を示すものではありません。</div>
+        <ConfirmDeleteButton className="learning-dismissed-reset" ariaLabel="学習支援の履歴を削除" disabled={viewModel.requestState !== "idle"} onConfirm={() => send({ type: "clearLearningHistory" })} label="学習支援の履歴を削除" />
+      </div>}
+      <LearningProfileSettings
+        value={learningProfile}
+        onChange={setLearningProfile}
+        dismissedCount={viewModel?.learningProfile?.dismissedConcepts.length ?? 0}
+        onResetDismissed={() => {
+          // 下書きではなく保存済みの値に対して、却下の一覧だけを空にする。
+          const saved = toLearningProfileDraft(viewModel?.learningProfile);
+          send({ type: "saveLearningProfile", profile: { ...saved, dismissedConcepts: [] } });
+        }}
+      />
+
+      <div className="settings-section">
         <span className="material-symbols-outlined">speed</span> 助言の頻度
       </div>
 
@@ -687,6 +727,21 @@ function ProviderSettingsHeading({ providerId }: { providerId: AiProviderId }) {
       {PROVIDER_LABELS[providerId]} の設定
     </div>
   );
+}
+
+function formatLearningDuration(seconds: number): string {
+  return seconds < 60 ? `${seconds}秒` : `${Math.round(seconds / 60)}分`;
+}
+
+function toLearningProfileDraft(profile?: LearningProfileDraft): LearningProfileDraft {
+  const source = profile ?? DEFAULT_LEARNING_PROFILE;
+  return {
+    knownLanguages: source.knownLanguages.map((item) => item.level ? { languageId: item.languageId, level: item.level } : { languageId: item.languageId }),
+    comparisonMode: source.comparisonMode,
+    stuckDetectionEnabled: source.stuckDetectionEnabled ?? false,
+    stuckInterventionEnabled: source.stuckInterventionEnabled ?? false,
+    learningHistoryEnabled: source.learningHistoryEnabled ?? false
+  };
 }
 
 function normalizeExcludeGlobs(value: string): string {
@@ -990,59 +1045,6 @@ function OrcaRouterModelButtonGroup({
   );
 }
 
-function SettingTitle({
-  icon,
-  iconNode,
-  endControl,
-  children,
-  help,
-  id,
-  htmlFor
-}: {
-  icon?: string;
-  iconNode?: ReactNode;
-  endControl?: ReactNode;
-  children: ReactNode;
-  help: string;
-  id?: string;
-  htmlFor?: string;
-}) {
-  const tooltipId = useId();
-  const content = (
-    <>
-      {icon && <span className="material-symbols-outlined setting-title-icon" aria-hidden="true">{icon}</span>}
-      {iconNode}
-      <span>{children}</span>
-    </>
-  );
-
-  return (
-    <div className="setting-title-row">
-      {htmlFor ? (
-        <label id={id} className="setting-label setting-title" htmlFor={htmlFor}>{content}</label>
-      ) : (
-        <div id={id} className="setting-label setting-title">{content}</div>
-      )}
-      <div className="setting-title-actions">
-        {endControl}
-        <div className="setting-help">
-          <button
-            type="button"
-            className="setting-help-button"
-            aria-label="この項目のヘルプ"
-            aria-describedby={tooltipId}
-          >
-            <HelpCircleIcon />
-          </button>
-          <div id={tooltipId} className="setting-help-tooltip" role="tooltip">
-            {help}
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 function RoutingToggle({ checked, disabled, onChange }: {
   checked: boolean;
   disabled: boolean;
@@ -1061,26 +1063,6 @@ function RoutingToggle({ checked, disabled, onChange }: {
       <span className="routing-switch-thumb" />
     </span>
   </button>;
-}
-
-function HelpCircleIcon() {
-  return (
-    <svg
-      className="setting-help-icon"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.8"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      focusable="false"
-    >
-      <circle cx="12" cy="12" r="9.5" />
-      <path d="M9.4 9.1a2.75 2.75 0 1 1 4.7 1.95c-.98.97-2.1 1.45-2.1 2.95" />
-      <path d="M12 17h.01" />
-    </svg>
-  );
 }
 
 function LmStudioServerControl({

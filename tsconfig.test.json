@@ -98,6 +98,20 @@
     "test/AdviceService.test.ts",
     "test/AutomaticGuidance.test.ts",
     "test/ConnectionService.test.ts",
-    "test/EvalRunner.test.ts"
+    "test/EvalRunner.test.ts",
+    "test/ComparisonEval.test.ts",
+    "src/shared/learningProfile.ts",
+    "src/shared/languageConcepts.ts",
+    "src/services/ComparisonPolicy.ts",
+    "src/services/LearningProfileService.ts",
+    "src/services/StuckSignalTracker.ts",
+    "test/StuckSignalTracker.test.ts",
+    "test/StuckDetectionCoordinator.test.ts",
+    "test/LearningSupport.test.ts",
+    "test/LearningHistory.test.ts",
+    "test/SharedStorage.test.ts",
+    "test/ConversationTransmission.test.ts",
+    "test/ComparisonPolicy.test.ts",
+    "test/LearningProfile.test.ts"
   ]
 }

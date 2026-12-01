@@ -10,10 +10,14 @@ import type { GuidanceRequestInput } from "../src/services/AdviceService";
 import type { AiProviderId, AssistanceDepth, GuidanceContext, NavigatorSessionState, NavigatorSettings } from "../src/shared/types";
 import { classifyRoutingTask } from "../src/shared/adaptiveProviderRouting";
 import { ReferenceContextError, type ReferenceAction, type ReferenceExcerpt, type ContextSource } from "../src/shared/referenceContext";
+import { LearningSupportCoordinator, interventionKey } from "../src/application/coordinators/LearningSupportCoordinator";
+import { normalizeLearningProfile } from "../src/shared/learningProfile";
+import type { StuckTopicSnapshot } from "../src/services/StuckSignalTracker";
 
 const loader = Module as unknown as { _load(id: string, parent: unknown, isMain: boolean): unknown };
 const originalLoad = loader._load;
 let workspaceTrusted = true;
+let learningEditor: vscode.TextEditor | undefined;
 class Emitter<T> {
   private listeners: ((value: T) => void)[] = [];
   public event = (listener: (value: T) => void) => {
@@ -26,6 +30,8 @@ class Emitter<T> {
 loader._load = (id, parent, isMain) => id === "vscode" ? {
   EventEmitter: Emitter,
   workspace: { get isTrusted() { return workspaceTrusted; } },
+  window: { get activeTextEditor() { return learningEditor; }, showTextDocument: async () => learningEditor },
+  Range: class { public constructor(_a: number, _b: number, _c: number, _d: number) {} },
   CancellationTokenSource: class {
     public token = { isCancellationRequested: false };
     public cancel(): void { this.token.isCancellationRequested = true; }
@@ -45,6 +51,7 @@ loader._load = originalLoad;
 
 interface Options { kind: "always"; prepared: PreparedGuidanceRequest; assistanceDepth: AssistanceDepth }
 interface Driver {
+  acceptLearningSuggestion(id: string): Promise<void>;
   cancelGuidanceRequest(): void;
   manageReferenceContext(action: ReferenceAction): Promise<void>;
   askForGuidanceWithCurrentContext(userPrompt: string, additionalContext?: string): Promise<void>;
@@ -1267,4 +1274,380 @@ test("自動助言の収集・送信・保存ラベルが高→低の切替に�
     assert.equal(sent.length, 3);
     assert.equal(state.conversationHistory.length, 2, "an answer for code edited during the response must not be displayed or saved");
   }
+});
+
+
+function attachLearningSupport(h: Awaited<ReturnType<typeof lifecycleHarness>>, mode: "manual" | "always") {
+  const documentKey = "file:///repo/app.ts";
+  learningEditor = { document: { uri: { fsPath: "/repo/app.ts", toString: () => documentKey }, languageId: "typescript", lineCount: 100, version: 1 } } as unknown as vscode.TextEditor;
+  h.state.mode = mode;
+  h.context.activeFileLanguage = "typescript";
+  const topic: StuckTopicSnapshot = { documentKey, topicId: "occ-learning", state: "Struggling", kind: "diagnostic", score: 6,
+    groups: ["A", "C"], durationMs: 100000, lineStart: 10, lineEnd: 10, code: "2322" };
+  const driver = h.driver as unknown as { stuckSuggestion?: { id: string }; createStuckSuggestion(topic: StuckTopicSnapshot): { id: string } | undefined };
+  const completions: Record<string, unknown>[] = [];
+  const support = new LearningSupportCoordinator({
+    runtime: () => ({ enabled: true, mode: h.state.mode, connected: true, requestIdle: h.state.requestState === "idle",
+      composerActive: false, paused: false, focused: true, documentKey, editorIdleMs: 20000, idleDelayMs: 100, requestIntervalMs: 200 }),
+    requestReevaluation: () => true, cancelReevaluation: () => {}, log: entry => { completions.push(entry); },
+    showSuggestion: value => { driver.stuckSuggestion = value ? driver.createStuckSuggestion(value) : undefined; }
+  });
+  Object.assign(h.driver, { learningSupport: support, feedbackStore: { getTendencySummary: () => ({ goodPatterns: [], badAvoidPatterns: [] }) }, learningProfileService: { getProfile: () => normalizeLearningProfile({
+    knownLanguages: [{ languageId: "php" }], stuckDetectionEnabled: true, stuckInterventionEnabled: true }) } });
+  return { support, topic, completions, key: interventionKey(topic), suggestion: () => driver.stuckSuggestion,
+    dispose: () => { support.dispose(); learningEditor = undefined; h.dispose(); } };
+}
+
+test("Phase 3b: no_advice 後の同じ文脈を1回だけ再判定し、観測に推定を付ける", async t => {
+  const sent: GuidanceRequestInput[] = [];
+  const h = await lifecycleHarness(async input => { sent.push(input); return { ok: true, text: "", outcome: "no_advice", focus: "none" }; });
+  const l = attachLearningSupport(h, "always"); t.after(l.dispose);
+  await h.driver.handleAutomaticGuidance(); assert.equal(sent.length, 1); assert.equal(sent[0].automaticObservation?.struggle, undefined);
+  l.support.update([l.topic], [l.key]);
+  const event: AutoAdviceTriggerEvent = { signals: [{ reason: "stuck_reevaluation", topicKey: l.key, occurredAt: Date.now() }], idleDurationMs: 100000 };
+  await h.driver.handleAutomaticGuidance(event); assert.equal(sent.length, 2);
+  assert.equal(sent[1].automaticObservation?.struggle?.level, "likely");
+  assert.equal(sent[1].automaticObservation?.struggle?.topic.lineStart, 11);
+  await h.driver.handleAutomaticGuidance(event); assert.equal(sent.length, 2);
+});
+
+test("Phase 3b: 再判定の発火前に論題が解消していれば、生成しない", async t => {
+  let requests = 0;
+  const h = await lifecycleHarness(async () => { requests++; return { ok: true, text: "助言" }; });
+  const l = attachLearningSupport(h, "always"); t.after(l.dispose);
+  l.support.update([l.topic], [l.key]); l.support.update([], [l.key]);
+  await h.driver.handleAutomaticGuidance({ signals: [{ reason: "stuck_reevaluation", topicKey: l.key, occurredAt: Date.now() }], idleDurationMs: 100000 });
+  assert.equal(requests, 0);
+});
+
+test("Phase 3b: 文脈収集中に必要時モードへ切り替えたら、自動再判定を送らない", async t => {
+  let requests = 0;
+  const h = await lifecycleHarness(async () => { requests++; return { ok: true, text: "助言" }; });
+  const l = attachLearningSupport(h, "always"); t.after(l.dispose);
+  l.support.update([l.topic], [l.key]);
+  Object.assign(h.driver, { collectGuidanceContextForDepth: async () => { h.state.mode = "manual"; return h.context; } });
+  await h.driver.handleAutomaticGuidance({ signals: [{ reason: "stuck_reevaluation", topicKey: l.key, occurredAt: Date.now() }], idleDurationMs: 100000 });
+  assert.equal(requests, 0);
+});
+
+test("Phase 3b: manual はローカルの提案だけを表示し、クリックで初めて相談する", async t => {
+  const sent: GuidanceRequestInput[] = [];
+  const h = await lifecycleHarness(async input => { sent.push(input); return { ok: true, text: "確認する点", focus: "review" }; });
+  const l = attachLearningSupport(h, "manual"); t.after(l.dispose);
+  l.support.update([l.topic], [l.key]); assert.equal(sent.length, 0); assert.ok(l.suggestion());
+  await h.driver.acceptLearningSuggestion(l.suggestion()!.id);
+  assert.equal(sent.length, 1); assert.equal(sent[0].learnerBackground, undefined); assert.equal(h.state.screen, "conversation");
+});
+
+for (const mode of ["manual", "always"] as const) {
+  for (const state of ["Watching", "Calm"] as const) {
+    test(`Phase 3b: ${mode} の生成中に ${state} へ減衰しても、同じ論題の回答を表示・保存する`, async t => {
+      let learning: ReturnType<typeof attachLearningSupport>;
+      const h = await lifecycleHarness(async () => {
+        learning.support.update([{ ...learning.topic, state, score: state === "Watching" ? 3.5 : 1 }], [learning.key]);
+        return { ok: true, text: "エラーの確認ポイント", focus: "review" };
+      });
+      learning = attachLearningSupport(h, mode); t.after(learning.dispose);
+      learning.support.update([learning.topic], [learning.key]);
+      if (mode === "manual") await h.driver.acceptLearningSuggestion(learning.suggestion()!.id);
+      else await h.driver.handleAutomaticGuidance({ signals: [{ reason: "stuck_reevaluation", topicKey: learning.key, occurredAt: Date.now() }], idleDurationMs: 100000 });
+      assert.deepEqual(h.state.conversationHistory.filter(entry => entry.role === "assistant").map(entry => entry.text), ["エラーの確認ポイント"]);
+      assert.equal(learning.completions.at(-1)?.outcome, "advice");
+      assert.equal(learning.completions.at(-1)?.staleDiscards, 0);
+    });
+  }
+
+  for (const change of ["resolved", "edited"] as const) {
+    test(`Phase 3b: ${mode} の生成中に ${change} になった回答は破棄する`, async t => {
+      let learning: ReturnType<typeof attachLearningSupport>;
+      const h = await lifecycleHarness(async () => {
+        if (change === "resolved") learning.support.update([], [learning.key]);
+        else h.editCode("const x = 2;");
+        return { ok: true, text: "古い回答", focus: "review" };
+      });
+      learning = attachLearningSupport(h, mode); t.after(learning.dispose);
+      learning.support.update([learning.topic], [learning.key]);
+      if (mode === "manual") await h.driver.acceptLearningSuggestion(learning.suggestion()!.id);
+      else await h.driver.handleAutomaticGuidance({ signals: [{ reason: "stuck_reevaluation", topicKey: learning.key, occurredAt: Date.now() }], idleDurationMs: 100000 });
+      assert.equal(h.state.conversationHistory.filter(entry => entry.role === "assistant").length, 0);
+      assert.equal(learning.completions.at(-1)?.outcome, "stale");
+      assert.equal(learning.completions.at(-1)?.staleDiscards, 1);
+    });
+  }
+}
+
+test("Phase 3b: manual の相談を送信前に取りやめたら、質問を会話に残さず理由を表示する", async t => {
+  let sent = 0;
+  const h = await lifecycleHarness(async () => { sent++; return { ok: true, text: "回答", focus: "review" }; });
+  const learning = attachLearningSupport(h, "manual"); t.after(learning.dispose);
+  learning.support.update([learning.topic], [learning.key]);
+  Object.assign(h.driver, { buildCurrentContextGuidanceOptions: async (question: string) => {
+    h.editCode("const y = 3;");
+    return { kind: "manual", userPrompt: question, assistanceDepth: "standard" };
+  } });
+  await h.driver.acceptLearningSuggestion(learning.suggestion()!.id);
+  assert.equal(sent, 0);
+  assert.equal(h.state.conversationHistory.length, 0);
+  assert.equal(h.state.screen, "main");
+  assert.match(h.state.statusMessage?.text ?? "", /送信しませんでした/);
+  assert.equal(learning.completions.at(-1)?.outcome, "stale");
+});
+
+test("Phase 3b: manual の回答を生成後に破棄したら、質問も取り除き理由を表示する", async t => {
+  const h = await lifecycleHarness(async () => { h.editCode("const x = 2;"); return { ok: true, text: "古い回答", focus: "review" }; });
+  const learning = attachLearningSupport(h, "manual"); t.after(learning.dispose);
+  learning.support.update([learning.topic], [learning.key]);
+  await h.driver.acceptLearningSuggestion(learning.suggestion()!.id);
+  assert.equal(h.state.conversationHistory.length, 0);
+  assert.equal(h.state.screen, "main");
+  assert.match(h.state.statusMessage?.text ?? "", /回答を表示しませんでした/);
+});
+
+test("Phase 3b: 日次上限で止めた再判定は試行に数えず、上限解除後に再び相談できる", async t => {
+  let limited = true, sent = 0;
+  const h = await lifecycleHarness(async () => { sent++; return { ok: true, text: "確認する点", focus: "review" }; });
+  const l = attachLearningSupport(h, "always"); t.after(l.dispose);
+  Object.assign(h.driver, { usageMeter: { isTokenLimitExceeded: () => limited }, pauseAutoAdviceForTokenLimit: () => {} });
+  l.support.update([l.topic], [l.key]);
+  const event: AutoAdviceTriggerEvent = { signals: [{ reason: "stuck_reevaluation", topicKey: l.key, occurredAt: Date.now() }], idleDurationMs: 100000 };
+  const records = (l.support as unknown as { records: Map<string, { phase: string; retryAfter: number }> }).records;
+  for (let i = 0; i < 3; i++) {
+    records.get(l.key)!.phase = "scheduled";
+    await h.driver.handleAutomaticGuidance(event);
+  }
+  assert.deepEqual(l.completions.map(entry => [entry.outcome, entry.attempts]), [["skipped", 0], ["skipped", 0], ["skipped", 0]]);
+  limited = false;
+  records.get(l.key)!.phase = "scheduled";
+  await h.driver.handleAutomaticGuidance(event);
+  assert.equal(sent, 1);
+  assert.equal(l.completions.at(-1)?.outcome, "advice");
+});
+
+test("Phase 3b: AIへの要求の失敗だけを通信エラーとして数える", async t => {
+  const h = await lifecycleHarness(async () => ({ ok: false, message: "接続できません", connectionState: "connected" }) as unknown as GuidanceRequestResult);
+  const l = attachLearningSupport(h, "always"); t.after(l.dispose);
+  l.support.update([l.topic], [l.key]);
+  await h.driver.handleAutomaticGuidance({ signals: [{ reason: "stuck_reevaluation", topicKey: l.key, occurredAt: Date.now() }], idleDurationMs: 100000 });
+  assert.equal(l.completions.at(-1)?.outcome, "error");
+  assert.equal(l.completions.at(-1)?.attempts, 1);
+});
+
+for (const enabled of [false, true]) {
+  test(`Phase 4: 比較チップの実際の相談経路で、履歴の保存はopt-in=${enabled}に従う`, async t => {
+    const h = await lifecycleHarness(async () => ({ ok: true, text: "PHPと比較すると、nullの扱いを確認してください。", focus: "review" }));
+    const l = attachLearningSupport(h, "manual"); t.after(l.dispose);
+    const recorded: string[] = [];
+    Object.assign(h.driver, {
+      learningProfileService: { getProfile: () => normalizeLearningProfile({ knownLanguages: [{ languageId: "php" }], comparisonMode: "suggest", learningHistoryEnabled: enabled }) },
+      diagnostic: () => {},
+      comparisonShownAt: new Map(),
+      didChangeStateEmitter: { fire() {} },
+      feedbackStore: { getTendencySummary: () => ({ goodPatterns: [], badAvoidPatterns: [] }), learningHistory: {
+        recordReaction: async () => { recorded.push("click"); },
+        recordAnswer: async () => { recorded.push("answer"); }
+      } },
+      learningSuggestion: { id: "comparison-chip", documentUri: l.topic.documentKey, documentVersion: 1,
+        languageId: "php", conceptId: "nullability", targetLanguageId: "typescript", sourceEntryId: "source" }
+    });
+    await h.driver.acceptLearningSuggestion("comparison-chip");
+    assert.deepEqual(recorded, enabled ? ["click", "answer"] : []);
+    assert.equal(h.state.conversationHistory.filter(entry => entry.role === "assistant").length, 1);
+  });
+}
+
+test("Phase 4: 解決を保存した後で履歴を無効にしても、墓標期限内の再発で解決記録を取り消す", async () => {
+  let enabled = true;
+  const calls: string[] = [];
+  const driver = Object.create(NavigatorController.prototype) as { recordStuckHistoryEvent(event: unknown): void };
+  Object.assign(driver, {
+    learningResolutionIds: new Map(), learningStuckTopics: new Set(),
+    learningProfileService: { getProfile: () => normalizeLearningProfile({ learningHistoryEnabled: enabled }) },
+    diagnostic: () => {},
+    didChangeStateEmitter: { fire() {} },
+    feedbackStore: { learningHistory: {
+      resolve: async (id: string) => { calls.push(`resolve:${id}`); },
+      reopen: async (id: string) => { calls.push(`reopen:${id}`); }
+    } }
+  });
+  driver.recordStuckHistoryEvent({ type: "resolved", documentKey: "file:///repo/app.ts", topicId: "occ-1", code: "2322", durationMs: 90_000, lastState: "Watching" });
+  enabled = false;
+  driver.recordStuckHistoryEvent({ type: "reopened", documentKey: "file:///repo/app.ts", topicId: "occ-1", code: "2322" });
+  // 無効の間の新しい解決は保存しない
+  driver.recordStuckHistoryEvent({ type: "resolved", documentKey: "file:///repo/app.ts", topicId: "occ-2", code: "2322", durationMs: 90_000, lastState: "Watching" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 2);
+  assert.match(calls[0], /^resolve:/);
+  assert.equal(calls[1], `reopen:${calls[0].slice("resolve:".length)}`);
+});
+
+test("Phase 4: つまずき判定に至らず（Calm のまま）消えた診断は、解決したつまずきとして保存しない", async () => {
+  const calls: string[] = [];
+  const driver = Object.create(NavigatorController.prototype) as { recordStuckHistoryEvent(event: unknown): void };
+  Object.assign(driver, {
+    learningResolutionIds: new Map(), learningStuckTopics: new Set(),
+    learningProfileService: { getProfile: () => normalizeLearningProfile({ learningHistoryEnabled: true }) },
+    diagnostic: () => {},
+    didChangeStateEmitter: { fire() {} },
+    feedbackStore: { learningHistory: {
+      resolve: async (id: string) => { calls.push(`resolve:${id}`); },
+      reopen: async (id: string) => { calls.push(`reopen:${id}`); }
+    } }
+  });
+  driver.recordStuckHistoryEvent({ type: "resolved", documentKey: "file:///repo/app.ts", topicId: "occ-calm", code: "2322", durationMs: 5_000, lastState: "Calm" });
+  driver.recordStuckHistoryEvent({ type: "reopened", documentKey: "file:///repo/app.ts", topicId: "occ-calm", code: "2322" });
+  driver.recordStuckHistoryEvent({ type: "resolved", documentKey: "file:///repo/app.ts", topicId: "occ-stuck", code: "2322", durationMs: 120_000, lastState: "Struggling" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 1);
+  assert.match(calls[0], /^resolve:/);
+});
+
+test("Phase 4: 一度つまずき判定に至った発生は、再発・減衰で Calm に戻ってから消えても解決として数える", async () => {
+  const calls: string[] = [];
+  const driver = Object.create(NavigatorController.prototype) as { recordStuckHistoryEvent(event: unknown): void };
+  Object.assign(driver, {
+    learningResolutionIds: new Map(), learningStuckTopics: new Set(),
+    learningProfileService: { getProfile: () => normalizeLearningProfile({ learningHistoryEnabled: true }) },
+    diagnostic: () => {},
+    didChangeStateEmitter: { fire() {} },
+    feedbackStore: { learningHistory: {
+      resolve: async (id: string) => { calls.push(`resolve:${id}`); },
+      reopen: async (id: string) => { calls.push(`reopen:${id}`); }
+    } }
+  });
+  const doc = "file:///repo/app.ts";
+  const transition = (topicId: string, from: string, to: string) => ({ type: "transition", from, to, documentKey: doc, topicId,
+    kind: "diagnostic", state: to, score: 3, groups: ["A"], code: "2322", durationMs: 90_000 });
+  // 再発: Watching で解決 → 墓標から再発（検知器は Calm に戻す）→ Calm のまま再び解決
+  driver.recordStuckHistoryEvent(transition("occ-reopen", "Calm", "Watching"));
+  driver.recordStuckHistoryEvent({ type: "resolved", documentKey: doc, topicId: "occ-reopen", code: "2322", durationMs: 90_000, lastState: "Watching" });
+  driver.recordStuckHistoryEvent({ type: "reopened", documentKey: doc, topicId: "occ-reopen", code: "2322" });
+  driver.recordStuckHistoryEvent({ type: "resolved", documentKey: doc, topicId: "occ-reopen", code: "2322", durationMs: 150_000, lastState: "Calm" });
+  // 減衰: Watching → Calm に戻ってから解決
+  driver.recordStuckHistoryEvent(transition("occ-decay", "Calm", "Watching"));
+  driver.recordStuckHistoryEvent(transition("occ-decay", "Watching", "Calm"));
+  driver.recordStuckHistoryEvent({ type: "resolved", documentKey: doc, topicId: "occ-decay", code: "2322", durationMs: 200_000, lastState: "Calm" });
+  // 至っていない発生は数えない
+  driver.recordStuckHistoryEvent({ type: "resolved", documentKey: doc, topicId: "occ-calm", code: "2322", durationMs: 5_000, lastState: "Calm" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.filter(call => call.startsWith("resolve:")).length, 3);
+  assert.equal(calls.filter(call => call.startsWith("reopen:")).length, 1);
+  assert.equal(calls[1], `reopen:${calls[0].slice("resolve:".length)}`);
+});
+
+test("Phase 4: 比較言語の名前が別の語の一部として出ただけ（Java と JavaScript）では、比較を提示したとして記録しない", async t => {
+  const h = await lifecycleHarness(async () => ({ ok: true, text: "JavaScriptでは null と undefined の両方を確認してください。", focus: "review" }));
+  const l = attachLearningSupport(h, "manual"); t.after(l.dispose);
+  const recorded: string[] = [];
+  const shownAt = new Map<string, number>();
+  Object.assign(h.driver, {
+    learningProfileService: { getProfile: () => normalizeLearningProfile({ knownLanguages: [{ languageId: "java" }], comparisonMode: "suggest", learningHistoryEnabled: true }) },
+    diagnostic: () => {},
+    comparisonShownAt: shownAt,
+    didChangeStateEmitter: { fire() {} },
+    feedbackStore: { getTendencySummary: () => ({ goodPatterns: [], badAvoidPatterns: [] }), learningHistory: {
+      recordReaction: async () => { recorded.push("click"); },
+      recordAnswer: async () => { recorded.push("answer"); }
+    } },
+    learningSuggestion: { id: "comparison-chip", documentUri: l.topic.documentKey, documentVersion: 1,
+      languageId: "java", conceptId: "nullability", targetLanguageId: "typescript", sourceEntryId: "source" }
+  });
+  await h.driver.acceptLearningSuggestion("comparison-chip");
+  assert.equal(h.state.conversationHistory.filter(entry => entry.role === "assistant").length, 1);
+  assert.deepEqual(recorded, ["click"]);
+  assert.equal(shownAt.has("typescript:nullability:java"), false);
+});
+
+test("共有データの読み直しに失敗しても、手元の保存データで送信を続ける", async t => {
+  const sent: GuidanceRequestInput[] = [];
+  const h = await lifecycleHarness(async input => { sent.push(input); return { ok: true, text: "助言", focus: "review" }; });
+  t.after(h.dispose);
+  const logged: Record<string, unknown>[] = [];
+  const busy = async () => { throw new Error("共有データの保存が使用中です。"); };
+  Object.assign(h.driver, { diagnostic: (entry: Record<string, unknown>) => { logged.push(entry); },
+    feedbackStore: { getTendencySummary: () => undefined, refresh: busy }, knowledgeStore: { findReusable: () => [], refresh: busy } });
+  await h.driver.handleAutomaticGuidance();
+  assert.equal(sent.length, 1);
+  assert.ok(logged.some(entry => entry.event === "shared_storage_refresh_failed"));
+});
+
+test("ローカル限定のナレッジは、LAN上のローカルLLMでも再利用し、クラウドでは再利用しない", async t => {
+  const sent: GuidanceRequestInput[] = [];
+  const h = await lifecycleHarness(async input => { sent.push(input); return { ok: true, text: "助言", focus: "review" }; });
+  t.after(h.dispose);
+  let model: { providerId: string; modelId: string; endpoint?: string } = { providerId: "lmStudio", modelId: "qwen", endpoint: "http://192.168.1.20:1234" };
+  const knowledge = { id: "knowledge", localOnly: true, title: "TypeScript", summary: "lesson", body: "lesson", status: "active", createdAt: "", updatedAt: "" };
+  const driver = h.driver as unknown as { findReusableKnowledge(context: unknown): unknown[] };
+  Object.assign(h.driver, { knowledgeStore: { findReusable: (_context: unknown, _limit: number, filter: (item: typeof knowledge) => boolean) => [knowledge].filter(filter) },
+    connectionService: { getConnectedModel: () => model } });
+  assert.equal(driver.findReusableKnowledge({}).length, 1);
+  model = { providerId: "copilot", modelId: "gpt" };
+  assert.equal(driver.findReusableKnowledge({}).length, 0);
+});
+
+test("読み直し失敗時は現在のコードで回答し、更新を確認できないナレッジ・評価傾向を送らない", async t => {
+  const sent: GuidanceRequestInput[] = [];
+  const h = await lifecycleHarness(async input => { sent.push(input); return { ok: true, text: "助言", focus: "review" }; });
+  t.after(h.dispose);
+  Object.assign(h.driver, {
+    knowledgeStore: { refresh: async () => { throw new Error("busy"); }, findReusable: () => [{ title: "STALE_PRIVATE_KNOWLEDGE", summary: "private" }] },
+    feedbackStore: { refresh: async () => { throw new Error("busy"); }, getTendencySummary: () => { throw new Error("must not use old feedback"); } }
+  });
+  await h.driver.handleAutomaticGuidance();
+  assert.equal(sent.length, 1); assert.deepEqual(sent[0].knowledgeItems, []);
+  const driver = h.driver as unknown as { currentFeedbackTendency(scope: { kind: "manual" }): unknown };
+  assert.equal(driver.currentFeedbackTendency({ kind: "manual" }), undefined);
+});
+
+test("Phase 4: 実際の検知器の解決・再発・再解決を、履歴には1件の解決として記録し、つまずかなかった診断は記録しない", async () => {
+  const { StuckSignalTracker, diagnosticKindKey } = require("../src/services/StuckSignalTracker") as typeof import("../src/services/StuckSignalTracker");
+  const calls: string[] = [];
+  const driver = Object.create(NavigatorController.prototype) as { recordStuckHistoryEvent(event: unknown): void };
+  Object.assign(driver, {
+    learningResolutionIds: new Map(), learningStuckTopics: new Set(),
+    learningProfileService: { getProfile: () => normalizeLearningProfile({ learningHistoryEnabled: true }) },
+    diagnostic: () => {}, didChangeStateEmitter: { fire() {} },
+    feedbackStore: { learningHistory: {
+      resolve: async (id: string) => { calls.push(`resolve:${id}`); },
+      reopen: async (id: string) => { calls.push(`reopen:${id}`); }
+    } }
+  });
+  const S = 1000, DOC = "file:///workspace/user.ts", FOCUSED = { focused: true, debugging: false };
+  const kindKey = diagnosticKindKey("ts", "2322", "Type 'string' is not assignable to type 'number'.");
+  const error = (line: number) => ({ kindKey, code: "2322", severity: "error" as const, startLine: line, endLine: line });
+  const tracker = new StuckSignalTracker();
+  const feed = (events: readonly unknown[]) => events.forEach(event => driver.recordStuckHistoryEvent(event));
+  // 同じエラーの近くで書いては消すを繰り返し、Watching まで進む
+  feed(tracker.noteDiagnostics(DOC, [error(10)], 0));
+  for (let i = 0; i < 6; i++) tracker.noteEdit(DOC, [{ startLine: 10, endLine: 10, insertedLineCount: 0, insertedChars: i % 2 ? 0 : 3, deletedChars: i % 2 ? 3 : 0 }], (5 + i * 10) * S);
+  feed(tracker.evaluate(95 * S, FOCUSED));
+  // 消えて60秒で解決 → 3分以内に再発（検知器は Calm に戻す）→ もう一度消えて解決
+  feed(tracker.noteDiagnostics(DOC, [], 100 * S));
+  feed(tracker.evaluate(161 * S, FOCUSED));
+  feed(tracker.noteDiagnostics(DOC, [error(11)], 170 * S));
+  feed(tracker.noteDiagnostics(DOC, [], 175 * S));
+  feed(tracker.evaluate(236 * S, FOCUSED));
+  // 別の、すぐ直したエラー（つまずき判定に至らない）
+  const quick = diagnosticKindKey("ts", "2304", "Cannot find name 'x'.");
+  feed(tracker.noteDiagnostics(DOC, [{ kindKey: quick, code: "2304", severity: "error", startLine: 40, endLine: 40 }], 300 * S));
+  feed(tracker.noteDiagnostics(DOC, [], 305 * S));
+  feed(tracker.evaluate(366 * S, FOCUSED));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 3, calls.join(","));
+  const [first, cancel, second] = calls;
+  assert.match(first, /^resolve:/);
+  assert.equal(cancel, `reopen:${first.slice("resolve:".length)}`);
+  assert.match(second, /^resolve:/);
+  assert.notEqual(second, first);
+});
+
+test("起動時に旧ナレッジの出典を補完できなかった間は、出典の分からない旧ナレッジを再利用しない", () => {
+  const driver = Object.create(NavigatorController.prototype) as { findReusableKnowledge(context: unknown): unknown[]; knowledgeBackfillPending: boolean };
+  const old = { id: "old", sourceAdviceId: "answer-1", title: "lesson", summary: "s", body: "b", status: "active", createdAt: "", updatedAt: "" };
+  const fresh = { id: "new", referenceSourceIds: [], title: "lesson", summary: "s", body: "b", status: "active", createdAt: "", updatedAt: "" };
+  Object.assign(driver, { knowledgeStore: { findReusable: (_context: unknown, _limit: number, filter: (item: unknown) => boolean) => [old, fresh].filter(filter) },
+    connectionService: { getConnectedModel: () => ({ providerId: "copilot", modelId: "gpt" }) } });
+  driver.knowledgeBackfillPending = true;
+  assert.deepEqual(driver.findReusableKnowledge({}).map(item => (item as { id: string }).id), ["new"]);
+  driver.knowledgeBackfillPending = false;
+  assert.deepEqual(driver.findReusableKnowledge({}).map(item => (item as { id: string }).id), ["old", "new"]);
 });

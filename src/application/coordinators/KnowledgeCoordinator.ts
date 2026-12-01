@@ -1,3 +1,4 @@
+import { assertConversationDestination, conversationDestination, isLocalOnlyConversationEntry } from "../../shared/conversationTransmission";
 import { AdviceService } from "../../services/AdviceService";
 import { ConnectionService } from "../../services/ConnectionService";
 import { ConversationStore } from "../../services/ConversationStore";
@@ -28,6 +29,7 @@ export class KnowledgeCoordinator {
 
   public buildItems(state: NavigatorSessionState): KnowledgeListItem[] {
     return this.knowledgeStore.list({ query: state.knowledgeQuery }).map((item) => ({
+      localOnly: item.localOnly,
       id: item.id,
       title: item.title,
       summary: item.summary,
@@ -46,6 +48,7 @@ export class KnowledgeCoordinator {
       ? this.conversationStore.findStreamByEntryId(selected.sourceAdviceId)
       : undefined;
     return {
+      localOnly: selected.localOnly,
       id: selected.id,
       title: selected.title,
       summary: selected.summary,
@@ -86,19 +89,10 @@ export class KnowledgeCoordinator {
   public async save(conversationId?: string): Promise<void> {
     const state = this.host.getState();
     if (state.requestState !== "idle") return;
-    if (state.conversationHistory.some(entry => entry.requestPlan?.referenceLocalOnly)) {
-      this.host.patchSession({ statusMessage: { kind: "warning", text: "ローカル限定の参照資料を含む会話は、共通ナレッジへ保存できません。" } });
-      return;
-    }
     const source = conversationId
       ? state.conversationHistory.find((entry) => entry.id === conversationId && entry.role === "assistant")
       : findSelectedConversation(state) ?? findLatestAssistant(state.conversationHistory);
-    if (!source) {
-      this.host.patchSession({ statusMessage: { kind: "warning", text: "保存できるアドバイスがまだありません。" } });
-      return;
-    }
-
-    const existing = this.knowledgeStore.getBySourceAdviceId(source.id);
+    const existing = source ? this.knowledgeStore.getBySourceAdviceId(source.id) : undefined;
     if (existing) {
       this.select(existing.id);
       this.host.patchSession({
@@ -112,6 +106,25 @@ export class KnowledgeCoordinator {
       return;
     }
 
+    if (state.conversationHistory.some(entry => entry.requestPlan?.referenceLocalOnly)) {
+      this.host.patchSession({ statusMessage: { kind: "warning", text: "ローカル限定の参照資料を含む会話は、共通ナレッジへ保存できません。" } });
+      return;
+    }
+    if (!source) {
+      this.host.patchSession({ statusMessage: { kind: "warning", text: "保存できるアドバイスがまだありません。" } });
+      return;
+    }
+
+    const conversation = buildConversationWindow(state, source);
+    if (conversation.some(entry => entry.transmissionClass === "excluded")) {
+      this.host.patchSession({ statusMessage: { kind: "warning", text: "除外された会話を含むため、ナレッジ化を中止しました。" } });
+      return;
+    }
+    try { assertConversationDestination(conversation, conversationDestination(this.connectionService.getConnectedModel())); }
+    catch (error) {
+      this.host.patchSession({ statusMessage: { kind: "warning", text: (error as Error).message } });
+      return;
+    }
     this.host.patchSession({
       requestState: "saving_knowledge",
       statusMessage: { kind: "info", text: "接続中の AI でアドバイスをナレッジ用に整理しています..." }
@@ -121,7 +134,7 @@ export class KnowledgeCoordinator {
       const modelLabel = this.host.getCurrentModelLabel();
       const draftResult = await this.adviceService.createKnowledgeDraft({
         source: { ...source, context: this.host.getGuidanceContext(source.id) },
-        conversation: buildConversationWindow(state, source)
+        conversation
       });
       if (!draftResult.ok) {
         this.host.patchSession({
@@ -139,6 +152,7 @@ export class KnowledgeCoordinator {
         summary: draftResult.draft.summary,
         body: draftResult.draft.body,
         sourceAdviceId: source.id,
+        localOnly: conversation.some(isLocalOnlyConversationEntry),
         referenceSourceIds: [...new Set(state.conversationHistory.flatMap(entry =>
           entry.requestPlan?.referenceSourceIds ?? entry.requestPlan?.referenceDocuments?.map(doc => doc.sourceId) ?? []))],
         providerId: model?.providerId,

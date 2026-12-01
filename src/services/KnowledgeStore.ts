@@ -1,8 +1,10 @@
+import { DatabaseLockBusyError, withDatabaseFileLock } from "./DatabaseFileLock";
+import { conversationDestination } from "../shared/conversationTransmission";
 import * as path from "path";
 import * as vscode from "vscode";
 import { randomUUID } from "node:crypto";
 import { AiProviderId, GuidanceContext } from "../shared/types";
-import { openDatabaseWithBackup, writeFileAtomically } from "./AtomicFileStorage";
+import { databaseChangeMarker, openDatabaseWithBackup, writeFileAtomically } from "./AtomicFileStorage";
 import { escapeKnowledgeLikePattern, normalizeKnowledgeSearchText } from "./KnowledgeSearch";
 import { SerialTaskQueue } from "./SerialTaskQueue";
 
@@ -35,6 +37,7 @@ const MAX_KNOWLEDGE_MODEL_FIELD_LENGTH = 500;
 const MAX_SOURCE_ADVICE_ID_LENGTH = 200;
 
 export interface KnowledgeRecord {
+  localOnly?: boolean;
   referenceSourceIds?: string[];
   id: string;
   title: string;
@@ -50,6 +53,7 @@ export interface KnowledgeRecord {
 }
 
 export interface KnowledgeCreateInput {
+  localOnly?: boolean;
   referenceSourceIds?: string[];
   title: string;
   summary: string;
@@ -88,10 +92,18 @@ export class KnowledgeStore implements vscode.Disposable {
       locateFile: (file) => require.resolve(`sql.js/dist/${file}`)
     });
 
-    this.db = await openDatabaseWithBackup(this.dbUri, SQL.Database);
-    this.migrate();
-    this.invalidateCache();
-    await this.persist();
+    const load = async (save: boolean) => {
+      this.db = await openDatabaseWithBackup(this.dbUri!, SQL.Database);
+      const loaded = databaseChangeMarker(this.db);
+      this.migrate();
+      this.invalidateCache();
+      // 変更がなければ起動時に書き直さない（他のプログラムがファイルを開いていると失敗するため）
+      if (save && databaseChangeMarker(this.db) !== loaded) await this.persist();
+    };
+    // 他のウィンドウが保存中（デバッガで停止中など）でも起動は止めない。読み込みだけ行い、
+    // 書き込みは次の保存に任せる（保存は排他を取り直し、ディスクの最新を読み直してから行う）。
+    await withDatabaseFileLock(this.dbUri, () => load(true))
+      .catch(error => { if (error instanceof DatabaseLockBusyError) return load(false); throw error; });
   }
 
   /**
@@ -133,9 +145,11 @@ export class KnowledgeStore implements vscode.Disposable {
   }
 
   public async create(input: KnowledgeCreateInput): Promise<KnowledgeRecord> {
-    return this.mutationQueue.run(async () => {
+    return this.mutate(async () => {
       const now = new Date().toISOString();
       const record: KnowledgeRecord = {
+        // 下書きを作ったモデルも、会話の送信区分と同じ判定でローカルLLMかを決める（Ollamaのクラウドモデルは含めない）。
+        localOnly: input.localOnly === true || Boolean(input.providerId && conversationDestination({ providerId: input.providerId, modelId: input.modelId ?? "" }).local),
         referenceSourceIds: this.normalizeReferenceSources(input.referenceSourceIds ?? []),
         id: this.createId(),
         title: this.normalizeTitle(input.title),
@@ -152,9 +166,9 @@ export class KnowledgeStore implements vscode.Disposable {
 
       this.getDb().run(
         `INSERT INTO knowledge
-        (id, title, summary, body, status, source_advice_id, provider_id, model_id, model_label, created_at, updated_at, search_text, reference_sources_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [...this.toSqlParams(record), this.toSearchText(record), JSON.stringify(record.referenceSourceIds)]
+        (id, title, summary, body, status, source_advice_id, provider_id, model_id, model_label, created_at, updated_at, search_text, reference_sources_json, local_only)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [...this.toSqlParams(record), this.toSearchText(record), JSON.stringify(record.referenceSourceIds), record.localOnly ? 1 : 0]
       );
       this.invalidateCache();
       await this.persist();
@@ -163,7 +177,7 @@ export class KnowledgeStore implements vscode.Disposable {
   }
 
   public async update(id: string, input: KnowledgeUpdateInput): Promise<KnowledgeRecord | undefined> {
-    return this.mutationQueue.run(async () => {
+    return this.mutate(async () => {
       const existing = this.get(id);
       if (!existing) {
         return undefined;
@@ -199,7 +213,7 @@ export class KnowledgeStore implements vscode.Disposable {
   }
 
   public async delete(id: string): Promise<boolean> {
-    return this.mutationQueue.run(async () => {
+    return this.mutate(async () => {
       const existing = this.get(id);
       if (!existing) {
         return false;
@@ -213,7 +227,7 @@ export class KnowledgeStore implements vscode.Disposable {
   }
 
   public async approve(id: string): Promise<KnowledgeRecord | undefined> {
-    return this.mutationQueue.run(async () => {
+    return this.mutate(async () => {
       const existing = this.get(id);
       if (!existing) return undefined;
       if (existing.status === "active") return existing;
@@ -228,7 +242,7 @@ export class KnowledgeStore implements vscode.Disposable {
     });
   }
 
-  public findReusable(context: GuidanceContext, limit = 3, allowed: (record: KnowledgeRecord) => boolean = record => !record.referenceSourceIds?.length): KnowledgeRecord[] {
+  public findReusable(context: GuidanceContext, limit = 3, allowed: (record: KnowledgeRecord) => boolean = record => !record.localOnly && !record.referenceSourceIds?.length): KnowledgeRecord[] {
     const records = this.selectAllRecords().filter((record) => record.status === "active" && allowed(record));
     const keywords = this.extractContextKeywords(context);
     if (keywords.length === 0) {
@@ -248,7 +262,7 @@ export class KnowledgeStore implements vscode.Disposable {
 
   /** Adopt provenance from older saved answers before they can be reused without a policy. */
   public async backfillReferenceSources(resolve: (adviceId: string) => readonly string[]): Promise<void> {
-    await this.mutationQueue.run(async () => {
+    await this.mutate(async () => {
       let changed = false;
       for (const record of this.selectAllRecords()) {
         if (record.referenceSourceIds?.length || !record.sourceAdviceId) continue;
@@ -297,6 +311,7 @@ export class KnowledgeStore implements vscode.Disposable {
     this.ensureColumn("knowledge", "model_id", "TEXT");
     this.ensureColumn("knowledge", "search_text", "TEXT");
     this.ensureColumn("knowledge", "reference_sources_json", "TEXT");
+    this.ensureColumn("knowledge", "local_only", "INTEGER");
     this.backfillSearchText();
   }
 
@@ -333,6 +348,7 @@ export class KnowledgeStore implements vscode.Disposable {
     } catch { referenceSourceIds = ["invalid-reference-provenance"]; }
     return {
       referenceSourceIds,
+      localOnly: row.local_only === 1 || (row.local_only == null && (row.provider_id === "ollama" || row.provider_id === "lmStudio")),
       id: String(row.id),
       title: this.normalizeTitle(String(row.title)),
       summary: this.normalizeSummary(String(row.summary), String(row.body)),
@@ -425,6 +441,30 @@ export class KnowledgeStore implements vscode.Disposable {
       stmt.free();
     }
   }
+
+  /** 他ウィンドウの保存を取り込んでから変更する。失敗した変更はメモリにも残さない。 */
+  private mutate<T>(task: () => Promise<T>): Promise<T> {
+    return this.mutationQueue.run(() => withDatabaseFileLock(this.dbUri, async () => {
+      if (this.dbUri) {
+        const current = this.getDb();
+        const Database = current.constructor as new (data?: Uint8Array) => SqlJsDatabase;
+        this.db = await openDatabaseWithBackup(this.dbUri, Database);
+        current.close();
+        this.invalidateCache();
+      }
+      const db = this.getDb(), previous = db.export();
+      try { return await task(); }
+      catch (error) {
+        const Database = db.constructor as new (data?: Uint8Array) => SqlJsDatabase;
+        this.db = new Database(previous);
+        db.close();
+        this.invalidateCache();
+        throw error;
+      }
+    }));
+  }
+
+  public refresh(): Promise<void> { return this.mutate(async () => {}); }
 
   private async persist(): Promise<void> {
     if (!this.dbUri) {

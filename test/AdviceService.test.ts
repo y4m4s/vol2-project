@@ -409,3 +409,11 @@ test("修正再生成も最終入力上限を超えたら追加送信しない",
   assert.ok(!result.ok && result.connectionState === "connected");
   assert.equal(h.resets(), 0);
 });
+
+test("ナレッジAPIを直接呼んでもローカル限定の履歴をクラウドに送らない", async () => {
+  const h = harness();
+  const entry = { id: "private", role: "assistant" as const, text: "PRIVATE_MARKER", createdAt: "2026-12-01", kind: "manual" as const, transmissionClass: "localOnly" as const };
+  const result = await h.service.createKnowledgeDraft({ source: entry, conversation: [entry] });
+  assert.equal(result.ok, false);
+  assert.equal(h.requests.length, 0);
+});

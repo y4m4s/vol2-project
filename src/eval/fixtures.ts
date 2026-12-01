@@ -3,6 +3,7 @@ import { deriveModelProfile } from "../services/ModelProfile";
 import type { GuidancePromptInput } from "../services/PromptBuilder";
 import { applySkillContextPreset } from "../services/contextPreset";
 import { TASK_COMPLETION_SCENARIOS } from "./taskCompletionScenarios";
+import { COMPARISON_SCENARIOS } from "./comparisonScenarios";
 import {
   Check,
   excludes,
@@ -67,6 +68,7 @@ function richContext(): GuidanceContext {
 
 export const SCENARIOS: EvalScenario[] = [
   ...TASK_COMPLETION_SCENARIOS,
+  ...COMPARISON_SCENARIOS,
   ...automaticScenarios(),
   {
     id: "flow",

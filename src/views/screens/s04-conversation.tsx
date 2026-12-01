@@ -3,6 +3,7 @@ import { automaticGuidanceLabel } from "../../shared/automaticGuidance";
 import type { ReactNode, UIEvent } from "react";
 import { PageHeader } from "../webview/components/BackHeader";
 import { ChatInputComposer } from "../webview/components/ChatInputComposer";
+import { CurrentLearningSuggestion } from "../webview/components/LearningSuggestionChip";
 import { MermaidDiagram } from "../webview/components/MermaidDiagram";
 import { ReferencedFilesBadge } from "../webview/components/ReferencedFilesBadge";
 import { useApp } from "../webview/state/AppContext";
@@ -109,6 +110,8 @@ export function S04Conversation() {
 
         <div ref={chatBottomRef} />
       </div>
+
+      <CurrentLearningSuggestion />
 
       <div className="s04-stateless-note">
         各質問では、その時点の作業文脈、入力内容、入力予算内の会話メモリをAIへ送信します。

@@ -1,3 +1,4 @@
+import { assertConversationDestination, conversationDestination } from "../shared/conversationTransmission";
 import * as vscode from "vscode";
 import { createHash } from "node:crypto";
 import { guidanceContentDepth } from "./GuidanceDepthPolicy";
@@ -30,6 +31,7 @@ import {
   validateGuidanceResponse
 } from "./GuidanceResponsePolicy";
 import { buildGuidancePromptMessages, formatReferencedFileReason, GUIDANCE_POLICY_REVISION } from "./PromptBuilder";
+import type { LearnerBackground } from "./ComparisonPolicy";
 import type { KnowledgeRecord } from "./KnowledgeStore";
 import type { UsageMeter } from "./UsageMeter";
 import { waitWithFallback } from "./BoundedWait";
@@ -85,6 +87,7 @@ export interface GuidanceRequestInput {
   slashCommandScope?: SlashCommandScope;
   knowledgeItems?: KnowledgeRecord[];
   feedbackTendency?: FeedbackTendencySummary;
+  learnerBackground?: LearnerBackground;
 }
 
 export interface KnowledgeDraft {
@@ -248,6 +251,8 @@ export class AdviceService {
   }
 
   public async createKnowledgeDraft(input: KnowledgeDraftInput): Promise<KnowledgeDraftResult> {
+    try { assertConversationDestination(input.conversation, conversationDestination(this.connectionService.getConnectedModel())); }
+    catch (error) { return { ok: false, connectionState: this.connectionService.getState(), message: (error as Error).message }; }
     const result = await this.requestText(this.buildKnowledgePrompt(input));
     if (!result.ok) {
       return result;
