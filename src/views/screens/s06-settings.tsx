@@ -1,3 +1,4 @@
+import { ConfirmDeleteButton } from "../webview/components/ConfirmDeleteButton";
 import { useEffect, useState } from "react";
 import { PageHeader, PageTitleWithIcon } from "../webview/components/BackHeader";
 import { ProviderLogo } from "../webview/components/ProviderLogo";
@@ -553,6 +554,10 @@ export function S06Settings() {
         <span className="material-symbols-outlined" aria-hidden="true">account_circle</span> 学習プロファイル
       </div>
 
+      {viewModel?.learningHistory && <div className="setting-item">
+        <div className="setting-desc">学習支援の履歴: 比較への反応 {viewModel.learningHistory.reactions}件・解決したつまずき {viewModel.learningHistory.resolved}件（合計 {Math.round(viewModel.learningHistory.totalDurationSec / 60)}分）</div>
+        <ConfirmDeleteButton className="learning-dismissed-reset" ariaLabel="学習支援の履歴を削除" disabled={viewModel.requestState !== "idle"} onConfirm={() => send({ type: "clearLearningHistory" })} label="学習支援の履歴を削除" />
+      </div>}
       <LearningProfileSettings
         value={learningProfile}
         onChange={setLearningProfile}
@@ -725,7 +730,8 @@ function toLearningProfileDraft(profile?: LearningProfileDraft): LearningProfile
     knownLanguages: source.knownLanguages.map((item) => item.level ? { languageId: item.languageId, level: item.level } : { languageId: item.languageId }),
     comparisonMode: source.comparisonMode,
     stuckDetectionEnabled: source.stuckDetectionEnabled ?? true,
-    stuckInterventionEnabled: source.stuckInterventionEnabled ?? false
+    stuckInterventionEnabled: source.stuckInterventionEnabled ?? false,
+    learningHistoryEnabled: source.learningHistoryEnabled ?? false
   };
 }
 

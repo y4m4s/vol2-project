@@ -61,6 +61,7 @@ export type WebviewToExtension =
   | { type: "searchKnowledge"; query: string }
   | { type: "setAdditionalContext"; additionalContext: string }
   | { type: "setComposerActive"; active: boolean }
+  | { type: "clearLearningHistory" }
   | { type: "saveLearningProfile"; profile: SaveLearningProfilePayload }
   | { type: "acceptLearningSuggestion"; id: string }
   | { type: "dismissLearningSuggestion"; id: string; scope: "once" | "concept" };
@@ -68,6 +69,7 @@ export type WebviewToExtension =
 export type SaveLearningProfilePayload = Pick<LearningProfile, "knownLanguages" | "comparisonMode"> & {
   stuckDetectionEnabled?: boolean;
   stuckInterventionEnabled?: boolean;
+  learningHistoryEnabled?: boolean;
   /** 指定したときだけ置き換える（設定画面の「すべて戻す」） */
   dismissedConcepts?: string[];
 };
@@ -188,6 +190,7 @@ export function parseWebviewMessage(value: unknown): WebviewToExtension | undefi
       return isBoundedString(value.id, 1, 200) ? value as WebviewToExtension : undefined;
     case "dismissLearningSuggestion":
       return isBoundedString(value.id, 1, 200) && (value.scope === "once" || value.scope === "concept") ? value as WebviewToExtension : undefined;
+    case "clearLearningHistory": return { type: "clearLearningHistory" };
     case "saveLearningProfile":
       return isSaveLearningProfilePayload(value.profile) ? value as WebviewToExtension : undefined;
     case "searchKnowledge":
@@ -227,6 +230,7 @@ function isSaveLearningProfilePayload(value: unknown): value is SaveLearningProf
     ["off", "onRequest", "suggest", "auto"].includes(String(value.comparisonMode)) &&
     (value.stuckDetectionEnabled === undefined || typeof value.stuckDetectionEnabled === "boolean") &&
     (value.stuckInterventionEnabled === undefined || typeof value.stuckInterventionEnabled === "boolean") &&
+    (value.learningHistoryEnabled === undefined || typeof value.learningHistoryEnabled === "boolean") &&
     (value.dismissedConcepts === undefined || (Array.isArray(value.dismissedConcepts) && value.dismissedConcepts.length <= MAX_DISMISSED_CONCEPTS &&
       value.dismissedConcepts.every((item) => isBoundedString(item, 1, 100))));
 }

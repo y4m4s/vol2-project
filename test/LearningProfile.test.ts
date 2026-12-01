@@ -42,7 +42,7 @@ test("正規化で VS Code の言語IDをファミリーへ寄せ、未知・重
     comparisonMode: "onRequest",
     dismissedConcepts: [],
     stuckDetectionEnabled: true,
-    stuckInterventionEnabled: false
+    stuckInterventionEnabled: false, learningHistoryEnabled: false
   });
   const many = normalizeLearningProfile({ knownLanguages: LANGUAGE_FAMILY_IDS.map(languageId => ({ languageId })) });
   assert.equal(many.knownLanguages.length, MAX_KNOWN_LANGUAGES);
@@ -50,7 +50,7 @@ test("正規化で VS Code の言語IDをファミリーへ寄せ、未知・重
 
 test("以前の保存値に残っている targetLanguage は読み捨てる", () => {
   assert.deepEqual(normalizeLearningProfile({ knownLanguages: [], targetLanguage: "go", comparisonMode: "off" }),
-    { schemaVersion: 1, knownLanguages: [], comparisonMode: "off", dismissedConcepts: [], stuckDetectionEnabled: true, stuckInterventionEnabled: false });
+    { schemaVersion: 1, knownLanguages: [], comparisonMode: "off", dismissedConcepts: [], stuckDetectionEnabled: true, stuckInterventionEnabled: false, learningHistoryEnabled: false });
 });
 
 test("LearningProfileService は globalState の独立キーへ正規化して保存する", async () => {
@@ -64,7 +64,7 @@ test("LearningProfileService は globalState の独立キーへ正規化して�
   await service.saveProfile({ knownLanguages: [{ languageId: "php" }, { languageId: "php" }], comparisonMode: "off" });
   assert.deepEqual(data.get(LEARNING_PROFILE_STORAGE_KEY), {
     schemaVersion: 1, knownLanguages: [{ languageId: "php" }], comparisonMode: "off", dismissedConcepts: [], stuckDetectionEnabled: true,
-    stuckInterventionEnabled: false
+    stuckInterventionEnabled: false, learningHistoryEnabled: false
   });
   assert.equal(service.getProfile().comparisonMode, "off");
   await service.resetProfile();
@@ -217,4 +217,15 @@ test("Phase 3a の保存値は記録のみで移行し、支援の有効化は�
   await service.dismissConcept("typescript:nullability");
   assert.equal(service.getProfile().stuckInterventionEnabled, true);
   assert.equal(parseWebviewMessage({ type: "saveLearningProfile", profile: { knownLanguages: [], comparisonMode: "off", stuckInterventionEnabled: "yes" } }), undefined);
+});
+
+test("Phase 4の設定・削除メッセージを検証し、部分保存でもopt-inを維持する", async () => {
+  assert.ok(parseWebviewMessage({ type: "saveLearningProfile", profile: { knownLanguages: [], comparisonMode: "onRequest", learningHistoryEnabled: true } }));
+  assert.equal(parseWebviewMessage({ type: "saveLearningProfile", profile: { knownLanguages: [], comparisonMode: "onRequest", learningHistoryEnabled: "true" } }), undefined);
+  assert.deepEqual(parseWebviewMessage({ type: "clearLearningHistory" }), { type: "clearLearningHistory" });
+  const data = new Map<string, unknown>();
+  const service = new LearningProfileService({ get: (key: string) => data.get(key), update: async (key: string, value: unknown) => { data.set(key, value); } } as never);
+  await service.saveProfile({ learningHistoryEnabled: true });
+  await service.saveProfile({ comparisonMode: "off" });
+  assert.equal(service.getProfile().learningHistoryEnabled, true);
 });

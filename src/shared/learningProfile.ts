@@ -36,6 +36,8 @@ export interface LearningProfile {
   stuckDetectionEnabled: boolean;
   /** Phase 3b の提案・再判定。記録だけの既存設定を維持するため既定は false */
   stuckInterventionEnabled: boolean;
+  /** Phase 4: 本文を含まないローカル履歴と頻度調整。既定オフ */
+  learningHistoryEnabled: boolean;
 }
 
 interface LanguageCatalogEntry {
@@ -104,7 +106,8 @@ export const DEFAULT_LEARNING_PROFILE: LearningProfile = {
   comparisonMode: "onRequest",
   dismissedConcepts: [],
   stuckDetectionEnabled: true,
-  stuckInterventionEnabled: false
+  stuckInterventionEnabled: false,
+  learningHistoryEnabled: false
 };
 
 export function isLanguageFamilyId(value: unknown): value is LanguageFamilyId {
@@ -152,7 +155,8 @@ export function normalizeLearningProfile(value: unknown): LearningProfile {
     comparisonMode: isComparisonMode(source.comparisonMode) ? source.comparisonMode : DEFAULT_LEARNING_PROFILE.comparisonMode,
     dismissedConcepts: normalizeDismissedConcepts(source.dismissedConcepts),
     stuckDetectionEnabled: typeof source.stuckDetectionEnabled === "boolean" ? source.stuckDetectionEnabled : DEFAULT_LEARNING_PROFILE.stuckDetectionEnabled,
-    stuckInterventionEnabled: typeof source.stuckInterventionEnabled === "boolean" ? source.stuckInterventionEnabled : false
+    stuckInterventionEnabled: typeof source.stuckInterventionEnabled === "boolean" ? source.stuckInterventionEnabled : false,
+    learningHistoryEnabled: source.learningHistoryEnabled === true
   };
 }
 

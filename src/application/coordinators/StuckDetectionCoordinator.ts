@@ -15,6 +15,7 @@ export interface StuckDetectionHost {
   isExcluded(filePath: string): boolean;
   /** NaviCom Diagnostics への記録 */
   log(entry: Record<string, unknown>): void;
+  onEvent?(event: StuckEvent): void;
   onAssessment?(topics: readonly StuckTopicSnapshot[], knownKeys: readonly string[]): void;
 }
 
@@ -176,6 +177,7 @@ export class StuckDetectionCoordinator implements vscode.Disposable {
 
   private record(events: readonly StuckEvent[]): void {
     for (const event of events) {
+      this.host.onEvent?.(event);
       const language = this.languageByDocument.get(event.documentKey);
       if (event.type === "transition") {
         this.host.log({ event: "stuck_assessment", topic: event.kind, topicId: event.topicId, language, code: event.code,

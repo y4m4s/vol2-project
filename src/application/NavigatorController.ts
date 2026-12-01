@@ -1,3 +1,4 @@
+import type { LearningComparison } from "../services/LearningHistory";
 import * as vscode from "vscode";
 import { guidanceContentDepth } from "../services/GuidanceDepthPolicy";
 import { randomUUID } from "node:crypto";
@@ -57,7 +58,7 @@ import { getSkill } from "../shared/skills";
 import { LearningProfileService } from "../services/LearningProfileService";
 import { StuckDetectionCoordinator } from "./coordinators/StuckDetectionCoordinator";
 import { LearningSupportCoordinator, interventionKey, type InterventionOutcome } from "./coordinators/LearningSupportCoordinator";
-import type { StuckTopicSnapshot } from "../services/StuckSignalTracker";
+import type { StuckEvent, StuckTopicSnapshot } from "../services/StuckSignalTracker";
 import {
   dismissedConceptKey,
   EMPTY_COMPARISON_EVIDENCE,
@@ -191,6 +192,8 @@ export class NavigatorController implements vscode.Disposable {
   /** つまずき検知（Phase 3a・シャドーモード）。記録だけで、表示や介入はしない */
   private readonly stuckDetection?: StuckDetectionCoordinator;
   private readonly learningSupport?: LearningSupportCoordinator;
+  private readonly learningResolutionIds = new Map<string, { id: string; at: number }>();
+  private readonly learningStuckTopics = new Set<string>();
   private stuckSuggestion?: StoredStuckSuggestion;
   /** Last stop reason shown for automatic guidance; repeated triggers do not re-announce it. */
   private lastAutomaticStopNotice?: string;
@@ -219,6 +222,7 @@ export class NavigatorController implements vscode.Disposable {
       isEnabled: () => Boolean(this.learningProfileService) && this.getLearningProfile().stuckDetectionEnabled,
       isExcluded: (filePath) => this.isComparisonFileExcluded(filePath),
       log: (entry) => this.diagnostic(entry),
+      onEvent: event => this.recordStuckHistoryEvent(event),
       onAssessment: (topics, knownKeys) => this.learningSupport?.update(topics, knownKeys)
     });
     this.learningSupport = new LearningSupportCoordinator({
@@ -344,6 +348,9 @@ export class NavigatorController implements vscode.Disposable {
         createGuidanceCard: (entry) => this.createGuidanceCard(entry),
         persistConversation: () => this.conversationCoordinator.persist(),
         onFeedbackSaved: async (entry, rating) => {
+          if (this.getLearningProfile().learningHistoryEnabled) {
+            await this.saveLearningHistory(() => this.feedbackStore.learningHistory?.rateAnswer(entry.id, rating));
+          }
           try { await this.providerRoutingCoordinator.recordFeedback(entry, rating); }
           catch (error) { this.diagnostic({ event: "provider_evaluation_persistence_failed", operation: "feedback",
             errorName: error instanceof Error ? error.name : "unknown" }); }
@@ -549,6 +556,7 @@ export class NavigatorController implements vscode.Disposable {
       currentRequestPlan,
       settings,
       learningProfile: this.getLearningProfile(),
+      learningHistory: this.feedbackStore.learningHistory?.summary(),
       learningSuggestion: this.getVisibleLearningSuggestion(),
       knowledgeItems: this.initialized ? this.knowledgeCoordinator.buildItems(state) : [],
       selectedKnowledge: this.initialized ? this.knowledgeCoordinator.buildSelected(state) : undefined,
@@ -775,6 +783,60 @@ export class NavigatorController implements vscode.Disposable {
     });
   }
 
+  private recordStuckHistoryEvent(event: StuckEvent): void {
+    const key = JSON.stringify([event.documentKey, event.topicId]);
+    for (const [oldKey, value] of this.learningResolutionIds) {
+      if (Date.now() - value.at >= 3 * 60_000) this.learningResolutionIds.delete(oldKey);
+    }
+    if (event.type === "transition") {
+      // 再発やスコアの減衰で Calm に戻ってから消えた場合も数えられるよう、つまずき判定に至った発生を覚える（メモリ上だけ）。
+      if (event.to !== "Calm") {
+        this.learningStuckTopics.add(key);
+        if (this.learningStuckTopics.size > 1000) this.learningStuckTopics.delete(this.learningStuckTopics.values().next().value!);
+      }
+      return;
+    }
+    if (event.type === "resolved") {
+      // 一度もつまずき判定（Watching 以上）に至らずに消えた診断は、つまずきの解決として数えない。
+      const reached = event.lastState !== "Calm" || this.learningStuckTopics.has(key);
+      if (!reached || !this.getLearningProfile().learningHistoryEnabled) return;
+      const id = randomUUID();
+      this.learningResolutionIds.set(key, { id, at: Date.now() });
+      if (this.learningResolutionIds.size > 1000) this.learningResolutionIds.delete(this.learningResolutionIds.keys().next().value!);
+      void this.saveLearningHistory(() => this.feedbackStore.learningHistory?.resolve(id, "diagnostic", event.code, event.durationMs));
+    } else if (event.type === "reopened") {
+      // 有効な間に保存した解決は、その後に履歴を無効にしても再発で取り消す（水増しを防ぐ）。
+      const previous = this.learningResolutionIds.get(key);
+      if (previous) void this.persistLearningHistory(() => this.feedbackStore.learningHistory?.reopen(previous.id));
+      this.learningResolutionIds.delete(key);
+    }
+  }
+
+  private async saveLearningHistory(task: () => Promise<void> | undefined): Promise<void> {
+    if (!this.getLearningProfile().learningHistoryEnabled) return;
+    await this.persistLearningHistory(task);
+  }
+
+  private async persistLearningHistory(task: () => Promise<void> | undefined): Promise<void> {
+    try { await task(); this.didChangeStateEmitter.fire(); }
+    catch { this.diagnostic({ event: "learning_history_persistence_failed" }); }
+  }
+
+  private recordComparisonReaction(id: string, candidate: { conceptId: string; languageId: string }, targetLanguage: string | undefined, reaction: "click" | "dismiss"): void {
+    const target = toLanguageFamily(targetLanguage);
+    if (!target) return;
+    const key: LearningComparison = { target, concept: candidate.conceptId, language: candidate.languageId };
+    void this.saveLearningHistory(() => this.feedbackStore.learningHistory?.recordReaction(`chip:${id}`, key, reaction));
+  }
+
+  public async clearLearningHistory(): Promise<void> {
+    if (this.sessionStore.getState().requestState !== "idle") return;
+    await this.feedbackStore.learningHistory?.clear();
+    this.learningResolutionIds.clear();
+    this.invalidateRequestPlan();
+    this.patchSession({ statusMessage: { kind: "info", text: "学習支援の履歴を削除しました。" } });
+  }
+
   public getLearningProfile(): LearningProfile {
     return this.learningProfileService?.getProfile() ?? { ...DEFAULT_LEARNING_PROFILE, knownLanguages: [] };
   }
@@ -805,7 +867,8 @@ export class NavigatorController implements vscode.Disposable {
     // 未登録なら証拠も集めない（ほとんどのユーザーで余計な処理をしない）。
     const evidence = profile.knownLanguages.length ? this.collectComparisonEvidence(topic) : undefined;
     const resolution: ComparisonResolution = resolveComparisonRequest({
-      profile, kind, slashCommand, userPrompt, activeLanguageId, evidence, recentlyShown: this.comparisonShownAt
+      profile, kind, slashCommand, userPrompt, activeLanguageId, evidence, recentlyShown: this.comparisonShownAt,
+      comparisonIntervals: profile.learningHistoryEnabled ? this.feedbackStore.learningHistory?.comparisonIntervals() : undefined
     });
     if (resolution.action === "notice") return { notice: resolution.message, userPrompt };
     if (resolution.action === "background") {
@@ -854,12 +917,15 @@ export class NavigatorController implements vscode.Disposable {
    * 回答の後始末。比較を実際に提示した（回答に比較の言語名が含まれる）ときと、チップを出したときに、
    * 同じ比較を繰り返さないよう時刻を記録する。新しい回答が出たら、前のチップは消す。
    */
-  private completeComparison(options: GuidanceExecutionOptions, adviceText: string | undefined, entryId: string): void {
+  private async completeComparison(options: GuidanceExecutionOptions, adviceText: string | undefined, entryId: string): Promise<void> {
     this.learningSuggestion = undefined;
     if (!adviceText) return;
     const now = Date.now();
     const background = options.learnerBackground;
     if (background?.concept && adviceText.includes(background.compareLanguageLabel)) {
+      if (background.targetLanguageId) await this.saveLearningHistory(() => this.feedbackStore.learningHistory?.recordAnswer(entryId, {
+        target: background.targetLanguageId!, concept: background.concept!.id, language: background.compareLanguageId
+      }));
       this.comparisonShownAt.set(recentlyShownKey(background.targetLanguageId, background.concept.id, background.compareLanguageId), now);
     }
     const candidate = options.comparisonSuggestion;
@@ -935,6 +1001,7 @@ export class NavigatorController implements vscode.Disposable {
     const compare = suggestion.comparison && this.getLearningProfile().comparisonMode === "suggest"
       ? resolveSuggestionBackground(this.getLearningProfile(), suggestion.comparison, document.languageId) : undefined;
     const background = compare?.action === "background" ? compare.background : comparison.background;
+    if (compare?.action === "background" && suggestion.comparison) this.recordComparisonReaction(suggestion.id, suggestion.comparison, document.languageId, "click");
     const question = compare?.action === "background"
       ? `${compare.background.compareLanguageLabel}と比べて、この箇所を説明してください`
       : topic.kind === "diagnostic" ? `L${line + 1}付近のエラーについて、解決に向けた着目点を教えてください` : `L${line + 1}付近のコードについて、次に確認する点を教えてください`;
@@ -990,6 +1057,7 @@ export class NavigatorController implements vscode.Disposable {
       if (resolution.action === "notice") this.patchGuidanceSession({ statusMessage: { kind: "info", text: resolution.message } });
       return;
     }
+    this.recordComparisonReaction(suggestion.id, suggestion, document.languageId, "click");
     const concept = findConcept(suggestion.conceptId);
     const question = `${languageLabel(suggestion.languageId)}と比べて${concept ? `「${concept.label}」を` : ""}説明してください`;
     this.diagnostic({ event: "learning_profile_comparison", source: "chip", language: suggestion.languageId,
@@ -1004,6 +1072,8 @@ export class NavigatorController implements vscode.Disposable {
   public async dismissLearningSuggestion(id: string, scope: "once" | "concept"): Promise<void> {
     const stuck = this.stuckSuggestion;
     if (stuck?.id === id) {
+      if (stuck.comparison) this.recordComparisonReaction(stuck.id, stuck.comparison,
+        vscode.workspace.textDocuments.find(doc => doc.uri.toString() === stuck.documentUri)?.languageId, "dismiss");
       if (scope === "concept" && stuck.comparison && this.learningProfileService) {
         const target = toLanguageFamily(vscode.window.activeTextEditor?.document.languageId);
         await this.learningProfileService.dismissConcept(dismissedConceptKey(target, stuck.comparison.conceptId));
@@ -1014,6 +1084,7 @@ export class NavigatorController implements vscode.Disposable {
     }
     const suggestion = this.learningSuggestion;
     if (!suggestion || suggestion.id !== id) return;
+    this.recordComparisonReaction(suggestion.id, suggestion, suggestion.targetLanguageId, "dismiss");
     this.learningSuggestion = undefined;
     if (scope === "concept" && this.learningProfileService) {
       await this.learningProfileService.dismissConcept(dismissedConceptKey(suggestion.targetLanguageId, suggestion.conceptId));
@@ -2116,7 +2187,7 @@ export class NavigatorController implements vscode.Disposable {
             errorName: error instanceof Error ? error.name : "unknown" });
         }
       }
-      this.completeComparison(options, isNoAdvice ? undefined : result.text, assistantEntry.id);
+      await this.completeComparison(options, isNoAdvice ? undefined : result.text, assistantEntry.id);
       // Stream creation resets these caches, so record the displayed focus only
       // after the stream has been created and its answer persisted.
       this.rememberAutomaticFocus(options, result.focus);

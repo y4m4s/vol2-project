@@ -1431,3 +1431,105 @@ test("Phase 3b: AIへの要求の失敗だけを通信エラーとして数え�
   assert.equal(l.completions.at(-1)?.outcome, "error");
   assert.equal(l.completions.at(-1)?.attempts, 1);
 });
+
+for (const enabled of [false, true]) {
+  test(`Phase 4: 比較チップの実際の相談経路で、履歴の保存はopt-in=${enabled}に従う`, async t => {
+    const h = await lifecycleHarness(async () => ({ ok: true, text: "PHPと比較すると、nullの扱いを確認してください。", focus: "review" }));
+    const l = attachLearningSupport(h, "manual"); t.after(l.dispose);
+    const recorded: string[] = [];
+    Object.assign(h.driver, {
+      learningProfileService: { getProfile: () => normalizeLearningProfile({ knownLanguages: [{ languageId: "php" }], comparisonMode: "suggest", learningHistoryEnabled: enabled }) },
+      diagnostic: () => {},
+      comparisonShownAt: new Map(),
+      didChangeStateEmitter: { fire() {} },
+      feedbackStore: { getTendencySummary: () => ({ goodPatterns: [], badAvoidPatterns: [] }), learningHistory: {
+        recordReaction: async () => { recorded.push("click"); },
+        recordAnswer: async () => { recorded.push("answer"); }
+      } },
+      learningSuggestion: { id: "comparison-chip", documentUri: l.topic.documentKey, documentVersion: 1,
+        languageId: "php", conceptId: "nullability", targetLanguageId: "typescript", sourceEntryId: "source" }
+    });
+    await h.driver.acceptLearningSuggestion("comparison-chip");
+    assert.deepEqual(recorded, enabled ? ["click", "answer"] : []);
+    assert.equal(h.state.conversationHistory.filter(entry => entry.role === "assistant").length, 1);
+  });
+}
+
+test("Phase 4: 解決を保存した後で履歴を無効にしても、墓標期限内の再発で解決記録を取り消す", async () => {
+  let enabled = true;
+  const calls: string[] = [];
+  const driver = Object.create(NavigatorController.prototype) as { recordStuckHistoryEvent(event: unknown): void };
+  Object.assign(driver, {
+    learningResolutionIds: new Map(), learningStuckTopics: new Set(),
+    learningProfileService: { getProfile: () => normalizeLearningProfile({ learningHistoryEnabled: enabled }) },
+    diagnostic: () => {},
+    didChangeStateEmitter: { fire() {} },
+    feedbackStore: { learningHistory: {
+      resolve: async (id: string) => { calls.push(`resolve:${id}`); },
+      reopen: async (id: string) => { calls.push(`reopen:${id}`); }
+    } }
+  });
+  driver.recordStuckHistoryEvent({ type: "resolved", documentKey: "file:///repo/app.ts", topicId: "occ-1", code: "2322", durationMs: 90_000, lastState: "Watching" });
+  enabled = false;
+  driver.recordStuckHistoryEvent({ type: "reopened", documentKey: "file:///repo/app.ts", topicId: "occ-1", code: "2322" });
+  // 無効の間の新しい解決は保存しない
+  driver.recordStuckHistoryEvent({ type: "resolved", documentKey: "file:///repo/app.ts", topicId: "occ-2", code: "2322", durationMs: 90_000, lastState: "Watching" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 2);
+  assert.match(calls[0], /^resolve:/);
+  assert.equal(calls[1], `reopen:${calls[0].slice("resolve:".length)}`);
+});
+
+test("Phase 4: つまずき判定に至らず（Calm のまま）消えた診断は、解決したつまずきとして保存しない", async () => {
+  const calls: string[] = [];
+  const driver = Object.create(NavigatorController.prototype) as { recordStuckHistoryEvent(event: unknown): void };
+  Object.assign(driver, {
+    learningResolutionIds: new Map(), learningStuckTopics: new Set(),
+    learningProfileService: { getProfile: () => normalizeLearningProfile({ learningHistoryEnabled: true }) },
+    diagnostic: () => {},
+    didChangeStateEmitter: { fire() {} },
+    feedbackStore: { learningHistory: {
+      resolve: async (id: string) => { calls.push(`resolve:${id}`); },
+      reopen: async (id: string) => { calls.push(`reopen:${id}`); }
+    } }
+  });
+  driver.recordStuckHistoryEvent({ type: "resolved", documentKey: "file:///repo/app.ts", topicId: "occ-calm", code: "2322", durationMs: 5_000, lastState: "Calm" });
+  driver.recordStuckHistoryEvent({ type: "reopened", documentKey: "file:///repo/app.ts", topicId: "occ-calm", code: "2322" });
+  driver.recordStuckHistoryEvent({ type: "resolved", documentKey: "file:///repo/app.ts", topicId: "occ-stuck", code: "2322", durationMs: 120_000, lastState: "Struggling" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 1);
+  assert.match(calls[0], /^resolve:/);
+});
+
+test("Phase 4: 一度つまずき判定に至った発生は、再発・減衰で Calm に戻ってから消えても解決として数える", async () => {
+  const calls: string[] = [];
+  const driver = Object.create(NavigatorController.prototype) as { recordStuckHistoryEvent(event: unknown): void };
+  Object.assign(driver, {
+    learningResolutionIds: new Map(), learningStuckTopics: new Set(),
+    learningProfileService: { getProfile: () => normalizeLearningProfile({ learningHistoryEnabled: true }) },
+    diagnostic: () => {},
+    didChangeStateEmitter: { fire() {} },
+    feedbackStore: { learningHistory: {
+      resolve: async (id: string) => { calls.push(`resolve:${id}`); },
+      reopen: async (id: string) => { calls.push(`reopen:${id}`); }
+    } }
+  });
+  const doc = "file:///repo/app.ts";
+  const transition = (topicId: string, from: string, to: string) => ({ type: "transition", from, to, documentKey: doc, topicId,
+    kind: "diagnostic", state: to, score: 3, groups: ["A"], code: "2322", durationMs: 90_000 });
+  // 再発: Watching で解決 → 墓標から再発（検知器は Calm に戻す）→ Calm のまま再び解決
+  driver.recordStuckHistoryEvent(transition("occ-reopen", "Calm", "Watching"));
+  driver.recordStuckHistoryEvent({ type: "resolved", documentKey: doc, topicId: "occ-reopen", code: "2322", durationMs: 90_000, lastState: "Watching" });
+  driver.recordStuckHistoryEvent({ type: "reopened", documentKey: doc, topicId: "occ-reopen", code: "2322" });
+  driver.recordStuckHistoryEvent({ type: "resolved", documentKey: doc, topicId: "occ-reopen", code: "2322", durationMs: 150_000, lastState: "Calm" });
+  // 減衰: Watching → Calm に戻ってから解決
+  driver.recordStuckHistoryEvent(transition("occ-decay", "Calm", "Watching"));
+  driver.recordStuckHistoryEvent(transition("occ-decay", "Watching", "Calm"));
+  driver.recordStuckHistoryEvent({ type: "resolved", documentKey: doc, topicId: "occ-decay", code: "2322", durationMs: 200_000, lastState: "Calm" });
+  // 至っていない発生は数えない
+  driver.recordStuckHistoryEvent({ type: "resolved", documentKey: doc, topicId: "occ-calm", code: "2322", durationMs: 5_000, lastState: "Calm" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.filter(call => call.startsWith("resolve:")).length, 3);
+  assert.equal(calls.filter(call => call.startsWith("reopen:")).length, 1);
+  assert.equal(calls[1], `reopen:${calls[0].slice("resolve:".length)}`);
+});

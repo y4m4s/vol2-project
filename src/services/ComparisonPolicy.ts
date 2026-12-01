@@ -103,6 +103,7 @@ export interface ComparisonRequest {
   /** `${target}:${concept}:${language}` → 最後に提示した時刻 */
   recentlyShown?: ReadonlyMap<string, number>;
   now?: number;
+  comparisonIntervals?: ReadonlyMap<string, number>;
 }
 
 export type ComparisonAssessment =
@@ -315,7 +316,7 @@ export function detectConcepts(target: LanguageFamilyId, evidence: ComparisonEvi
  * 比較が内容的に成り立つかを判定する（設計書 §5.1 の手順 1〜9）。モードは見ない。
  * 明示要求（質問文・/compare・チップ）ではこの判定を使わず、言語の決定順に従う。
  */
-export function assessComparison(request: Pick<ComparisonRequest, "profile" | "activeLanguageId" | "evidence" | "recentlyShown" | "now" | "userPrompt">): ComparisonAssessment {
+export function assessComparison(request: Pick<ComparisonRequest, "profile" | "activeLanguageId" | "evidence" | "recentlyShown" | "now" | "userPrompt" | "comparisonIntervals">): ComparisonAssessment {
   const { profile } = request;
   if (!profile.knownLanguages.length) return { applicable: false, reason: "no_profile" };
   const target = toLanguageFamily(request.activeLanguageId);
@@ -330,7 +331,7 @@ export function assessComparison(request: Pick<ComparisonRequest, "profile" | "a
   const now = request.now ?? Date.now();
   const recent = (concept: LanguageConcept, languageId: LanguageFamilyId): boolean => {
     const shownAt = request.recentlyShown?.get(recentlyShownKey(target, concept.id, languageId));
-    return shownAt !== undefined && now - shownAt < RECENTLY_SHOWN_WINDOW_MS;
+    return shownAt !== undefined && now - shownAt < (request.comparisonIntervals?.get(recentlyShownKey(target, concept.id, languageId)) ?? RECENTLY_SHOWN_WINDOW_MS);
   };
   let reason: "dismissed" | "no_counterpart" | "recently_shown" = "dismissed";
   for (const concept of detection.confirmed) {

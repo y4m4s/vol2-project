@@ -1,3 +1,4 @@
+import { LearningHistory } from "./LearningHistory";
 import * as vscode from "vscode";
 import { randomUUID } from "node:crypto";
 import {
@@ -55,6 +56,17 @@ export class FeedbackStore implements vscode.Disposable {
   private dbUri?: vscode.Uri;
   private readonly mutationQueue = new SerialTaskQueue();
 
+  public readonly learningHistory = new LearningHistory(() => this.getDb(), task => this.mutationQueue.run(async () => {
+    const db = this.getDb(), previous = db.export();
+    try { task(); await this.persist(); }
+    catch (error) {
+      const Database = db.constructor as new (data: Uint8Array) => SqlJsDatabase;
+      this.db = new Database(previous);
+      db.close();
+      throw error;
+    }
+  }));
+
   public constructor(private readonly storageUri: vscode.Uri) {}
 
   public async initialize(): Promise<void> {
@@ -67,6 +79,7 @@ export class FeedbackStore implements vscode.Disposable {
 
     this.db = await openDatabaseWithBackup(this.dbUri, SQL.Database);
     this.migrate();
+    this.learningHistory.initializeSchema();
     await this.persist();
   }
 

@@ -542,6 +542,7 @@ export interface NavigatorViewModel {
   settings: NavigatorSettings;
   /** 学習プロファイル（globalState）。設定画面の「学習プロファイル」で編集する */
   learningProfile?: LearningProfile;
+  learningHistory?: { reactions: number; resolved: number; totalDurationSec: number };
   /** 回答の後に出す比較の提案（suggest モード）。提案元の文書を開いているときだけ設定される */
   /** kind が "consultation" のときは、つまずいたときの相談の提案（比較ではない） */
   learningSuggestion?: { id: string; label: string; canDismissConcept?: boolean; kind?: "comparison" | "consultation" };
