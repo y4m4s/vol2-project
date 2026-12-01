@@ -59,7 +59,8 @@ NaviCom Diagnostics に次を記録する。コード・診断メッセージ・
 
 ## 3b へ進む前の確認
 
-1. 普段の作業でしばらく記録を有効にし、`stuck_assessment` の `to: "Struggling"` の行を拾う
+1. 普段の作業でしばらく記録を有効にし、`stuck_assessment` の `to: "Struggling"` の行を拾う。`node scripts/summarize-stuck-log.mjs` で、VS Code の既定のログフォルダから NaviCom Diagnostics のログを探し、Watching・Struggling への遷移を根拠ごとに集計して、振り返り用の表（Markdown）を出力できる。保存しておいたログのファイルやフォルダを引数に渡してもよい。出力するのは `stuck_*` の記録の項目だけである
+   - VS Code は古いログのフォルダを消す（確認した環境では直近10セッション分だけが残っていた）。校正に使うログは、数日ごとに別の場所へ写しておく
 2. それぞれについて、その時点で実際につまずいていたかを振り返り、当たり・外れを付ける。`groups` と `durationSec` を見ると、どの群が効いたかがわかる
 3. 外れが多い群があれば、その群の閾値（`STUCK_HEURISTICS`）を調整する。特に、A と C が同じ編集で同時に成立する重なり（設計書 §4.4）が誤検知の原因になっていないかを確認する
 4. 逆に、つまずいていたのに `Struggling` にならなかった場面がないかも確かめる（`Watching` で止まっていないか）
