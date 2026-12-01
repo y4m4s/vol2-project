@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { databaseLockEndpoint, LOCK_KEY_FILE, withDatabaseFileLock, withLeasedDatabaseFileLock } from "../src/services/DatabaseFileLock";
+import { databaseLockEndpoint, localDatabasePath, LOCK_KEY_FILE, withDatabaseFileLock, withLeasedDatabaseFileLock } from "../src/services/DatabaseFileLock";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
@@ -309,4 +309,31 @@ test("ファイル方式（macOS等）: 保持中は更新時刻を進め、待�
   await first;
   assert.ok(lastMtime > firstMtime);
   assert.deepEqual(order, ["first-end", "second"]);
+});
+
+/** VS Code が globalStorageUri として渡す vscode-userdata スキームの URI（実体はローカルのフォルダ） */
+class UserDataUri extends Uri {
+  public override readonly scheme = "vscode-userdata" as never;
+  public override with(value: { path: string }): Uri { return new UserDataUri(value.path); }
+  public static override joinPath(base: Uri, name: string): Uri { return new UserDataUri(path.join(base.fsPath, name)); }
+}
+
+test("VS Code が保存領域を vscode-userdata スキームで渡しても、共有DBを初期化・保存でき、排他もかかる", async t => {
+  const h = await fixture(t), storage = new UserDataUri(h.root) as never;
+  const joinPath = vscode.Uri.joinPath;
+  vscode.Uri.joinPath = (base: Uri, name: string) => base instanceof UserDataUri ? UserDataUri.joinPath(base, name) : joinPath(base, name);
+  t.after(() => { vscode.Uri.joinPath = joinPath; });
+  const knowledge = new KnowledgeStore(storage), feedback = new FeedbackStore(storage), routing = new ProviderEvaluationStore(storage);
+  h.stores.push(knowledge, feedback, routing);
+  await knowledge.initialize(); await feedback.initialize(); await routing.initialize();
+  await knowledge.create({ title: "lesson", summary: "summary", body: "body" });
+  assert.equal(knowledge.list({ query: "" }).length, 1);
+  assert.match((await fs.readFile(path.join(h.root, LOCK_KEY_FILE), "utf8")).trim(), /^[0-9a-f]{64}$/, "排他の鍵が作られた＝排他がかかった");
+  assert.equal(localDatabasePath({ scheme: "vscode-userdata", fsPath: path.join(h.root, "x.sqlite") }), path.join(h.root, "x.sqlite"));
+});
+
+test("ローカルのパスを持たない保存領域では、排他せずに処理を続ける（起動を止めない）", async () => {
+  assert.equal(localDatabasePath({ scheme: "vscode-remote", fsPath: "/remote/x.sqlite" }), undefined);
+  assert.equal(await withDatabaseFileLock({ scheme: "memfs", fsPath: "/x.sqlite" } as never, async () => "ok"), "ok");
+  assert.equal(await withLeasedDatabaseFileLock({ scheme: "memfs", fsPath: "/x.sqlite" } as never, async () => "ok"), "ok");
 });

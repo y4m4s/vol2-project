@@ -20,12 +20,14 @@ export const RECOVERY_STALE_MS = 5_000;
  * どちらもプロセス終了でOSが解放し、処理中は時間だけで奪わない。他OSはファイル方式を使う。
  */
 export async function withDatabaseFileLock<T>(uri: vscode.Uri | undefined, task: () => Promise<T>): Promise<T> {
-  if (!uri) return task();
-  if (uri.scheme !== "file") throw new Error("共有データベースにはfileスキームの保存領域が必要です。");
+  const fsPath = localDatabasePath(uri);
+  // ディスクを持たないストア（テスト等）や、ローカルのパスを持たない保存領域では排他せずに実行する
+  // （起動を止めない。排他を導入する前と同じ動作）。
+  if (!uri || !fsPath) return task();
   if (process.platform !== "win32" && process.platform !== "linux") return withLeasedDatabaseFileLock(uri, task);
   // OSがプロセス終了時に解放するIPCエンドポイントを排他に使う。
   // GC・デバッガ停止・スリープで更新が止まっても、実行中の所有者から奪わない。
-  const endpoint = await databaseLockEndpoint(uri.fsPath);
+  const endpoint = await databaseLockEndpoint(fsPath);
   const deadline = Date.now() + 10_000;
   while (true) {
     const server = createServer(socket => socket.destroy());
@@ -40,6 +42,15 @@ export async function withDatabaseFileLock<T>(uri: vscode.Uri | undefined, task:
     if (Date.now() >= deadline) throw new Error("共有データの保存が使用中です。しばらく待って再実行してください。");
     await new Promise(accept => setTimeout(accept, 25));
   }
+}
+
+/**
+ * 排他に使うローカルのパス。VS Code は拡張機能の保存領域（globalStorageUri）を
+ * `vscode-userdata` スキームで渡すことがあり、その実体はローカルのファイルなので同じく扱う。
+ * それ以外のスキーム（仮想ファイルシステム等）はローカルのパスを持たないため undefined。
+ */
+export function localDatabasePath(uri: Pick<vscode.Uri, "scheme" | "fsPath"> | undefined): string | undefined {
+  return uri && (uri.scheme === "file" || uri.scheme === "vscode-userdata") ? uri.fsPath : undefined;
 }
 
 /** 利用者だけが読める鍵ファイル。名前付きパイプ・抽象ソケットの名前はマシン全体で共有されるため、パスだけから推測されないようにする。 */
@@ -84,8 +95,9 @@ async function readOrCreateLockKey(directory: string): Promise<string> {
 /** Windows・Linux以外で使うファイル方式（更新時刻で生存を示し、終了・停止した所有者のロックを回収する）。テストでは全OSで直接呼ぶ。 */
 export async function withLeasedDatabaseFileLock<T>(uri: vscode.Uri | undefined, task: () => Promise<T>): Promise<T> {
   if (!uri) return task(); // ディスクを持たないストア（テスト等）
-  if (uri.scheme !== "file") throw new Error("共有データベースにはfileスキームの保存領域が必要です。");
-  const path = `${uri.fsPath}.lock`, token = `${process.pid}:${randomUUID()}`;
+  const fsPath = localDatabasePath(uri);
+  if (!fsPath) return task();
+  const path = `${fsPath}.lock`, token = `${process.pid}:${randomUUID()}`;
   const deadline = Date.now() + 10_000;
   while (true) {
     let handle;
