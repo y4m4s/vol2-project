@@ -165,6 +165,8 @@ export class NavigatorController implements vscode.Disposable {
   private readonly conversationCoordinator: ConversationCoordinator;
   private readonly navigationCoordinator: NavigationCoordinator;
   private unavailableSharedStores?: Set<string>;
+  /** 旧ナレッジの出典の補完が終わっていない（起動時に失敗した） */
+  private knowledgeBackfillPending = false;
   private readonly feedbackCoordinator: FeedbackCoordinator;
   private readonly knowledgeCoordinator: KnowledgeCoordinator;
   private readonly requestPlanCoordinator: RequestPlanCoordinator;
@@ -402,11 +404,15 @@ export class NavigatorController implements vscode.Disposable {
     await this.providerEvaluationStore.initialize();
     await this.conversationCoordinator.restore();
     if (this.referenceContext) {
+      // 旧ナレッジの出典の補完。失敗しても起動は止めず、次回の起動で補完する。
+      // 補完できなかった間は、出典の分からない旧ナレッジを再利用しない（参照資料の送信制限を迂回しないため）。
+      this.knowledgeBackfillPending = true;
       await this.knowledgeStore.backfillReferenceSources(adviceId => {
         const stream = this.conversationStore.findStreamByEntryId(adviceId);
         const entry = stream ? this.conversationStore.get(stream.id)?.entries.find(entry => entry.id === adviceId) : undefined;
         return entry?.requestPlan?.referenceSourceIds ?? entry?.requestPlan?.referenceDocuments?.map(doc => doc.sourceId) ?? [];
-      });
+      }).then(() => { this.knowledgeBackfillPending = false; },
+        error => this.writeDiagnostic({ event: "knowledge_backfill_failed", errorName: error instanceof Error ? error.name : "unknown" }));
     }
 
     const settings = this.settingsService.getSettings();
@@ -2487,6 +2493,7 @@ export class NavigatorController implements vscode.Disposable {
   private findReusableKnowledge(context: GuidanceContext): KnowledgeRecord[] {
     if (this.unavailableSharedStores?.has("knowledge")) return [];
     return this.knowledgeStore.findReusable(context, 3, record =>
+      !(this.knowledgeBackfillPending && record.sourceAdviceId && !record.referenceSourceIds?.length) &&
       (!record.localOnly || conversationDestination(this.connectionService.getConnectedModel()).local) &&
       (!record.referenceSourceIds?.length || Boolean(this.referenceContext?.canReuseReferenceSources(record.referenceSourceIds))));
   }

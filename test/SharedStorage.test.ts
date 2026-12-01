@@ -337,3 +337,72 @@ test("ローカルのパスを持たない保存領域では、排他せずに�
   assert.equal(await withDatabaseFileLock({ scheme: "memfs", fsPath: "/x.sqlite" } as never, async () => "ok"), "ok");
   assert.equal(await withLeasedDatabaseFileLock({ scheme: "memfs", fsPath: "/x.sqlite" } as never, async () => "ok"), "ok");
 });
+
+const { retryTransient, writeFileAtomically } = (() => {
+  const load = loader._load; loader._load = (id, parent, main) => id === "vscode" ? vscode : load(id, parent, main);
+  try { return require("../src/services/AtomicFileStorage") as typeof import("../src/services/AtomicFileStorage"); } finally { loader._load = load; }
+})();
+
+test("起動時に変更がなければ、4つのデータベースとも書き直さない（他のプログラムが開いていても起動できる）", async t => {
+  const h = await fixture(t), uri = h.uri;
+  const open = async () => {
+    const stores = [new ConversationStore(uri), new KnowledgeStore(uri), new FeedbackStore(uri), new ProviderEvaluationStore(uri)];
+    for (const store of stores) await store.initialize();
+    return stores;
+  };
+  // 初回は作成し、2回目は評価DBが初回に作らない索引を足すので書き込む（既存の動作）。3回目から変更はない
+  for (let i = 0; i < 2; i++) for (const store of await open()) store.dispose();
+  const writes: string[] = [];
+  const writeFile = vscode.workspace.fs.writeFile;
+  vscode.workspace.fs.writeFile = (target: Uri, bytes: Uint8Array) => { writes.push(path.basename(target.fsPath)); return writeFile(target, bytes); };
+  t.after(() => { vscode.workspace.fs.writeFile = writeFile; });
+  const second = await open(); h.stores.push(...second);
+  assert.deepEqual(writes, []);
+});
+
+test("書き込み・置き換えが一時的に失敗（EBUSY 等）しても、短くやり直して保存する。恒久的な失敗はすぐ返す", async t => {
+  let calls = 0;
+  assert.equal(await retryTransient(async () => { if (++calls < 3) throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" }); return "ok"; }, [1, 1, 1]), "ok");
+  assert.equal(calls, 3);
+  calls = 0;
+  await assert.rejects(retryTransient(async () => { calls++; throw new Error("invalid data"); }, [1, 1, 1]), /invalid data/);
+  assert.equal(calls, 1);
+  calls = 0;
+  await assert.rejects(retryTransient(async () => { calls++; throw Object.assign(new Error("busy"), { code: "EBUSY" }); }, [1, 1]), /busy/);
+  assert.equal(calls, 3);
+
+  const h = await fixture(t), target = new Uri(path.join(h.root, "knowledge.sqlite"));
+  await fs.writeFile(target.fsPath, "old");
+  const rename = vscode.workspace.fs.rename;
+  let busy = 1;
+  vscode.workspace.fs.rename = async (a: Uri, b: Uri) => { if (busy-- > 0) throw Object.assign(new Error("EBUSY: resource busy or locked, rename"), { code: "EBUSY" }); return rename(a, b); };
+  t.after(() => { vscode.workspace.fs.rename = rename; });
+  await writeFileAtomically(target as never, new TextEncoder().encode("new"));
+  assert.equal(await fs.readFile(target.fsPath, "utf8"), "new");
+  assert.equal(await fs.readFile(`${target.fsPath}.bak`, "utf8"), "old");
+});
+
+test("他のウィンドウが排他を持ったまま止まっていても（デバッガで停止中など）、起動時の読み込みは失敗させない", { timeout: 30_000 }, async t => {
+  const h = await fixture(t);
+  const first = new KnowledgeStore(h.uri); await first.initialize(); await first.create({ title: "lesson", summary: "summary", body: "body" }); first.dispose();
+  let release!: () => void;
+  const held = withDatabaseFileLock(new Uri(path.join(h.root, "knowledge.sqlite")) as never, () => new Promise<void>(resolve => { release = resolve; }));
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const second = new KnowledgeStore(h.uri); h.stores.push(second);
+  try {
+    await second.initialize();
+    assert.equal(second.list({ query: "" }).length, 1);
+  } finally { release(); await held; }
+});
+
+test("起動時に古い会話の整理（保存）が失敗しても、起動は止めずに会話を復元する", async () => {
+  let state = { requestState: "idle", screen: "main", screenHistory: [] } as unknown as NavigatorSessionState;
+  const coordinator = new ConversationCoordinator({ listPendingFeedbackDeletionIds: () => [],
+    pruneToLimit: async () => { throw new Error("disk unavailable"); },
+    getActiveStreamId: () => undefined, list: () => [] } as never, { deleteByConversationEntryIds: async () => {} } as never,
+    { getState: () => state, patchSession: (partial: Partial<NavigatorSessionState>) => { state = { ...state, ...partial }; },
+      activateContextSources() {} } as never);
+  const error = console.error; console.error = () => {};
+  try { await coordinator.restore(); } finally { console.error = error; }
+  assert.deepEqual(state.conversationHistory, []);
+});

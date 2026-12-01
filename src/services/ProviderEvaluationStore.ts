@@ -1,10 +1,10 @@
-import { withDatabaseFileLock } from "./DatabaseFileLock";
+import { DatabaseLockBusyError, withDatabaseFileLock } from "./DatabaseFileLock";
 import * as vscode from "vscode";
 import { randomUUID } from "node:crypto";
 import type { AiProviderId, FeedbackRating, RoutingTaskProfile, RoutingTaskPurpose } from "../shared/types";
 import type { RoutingObservedStats } from "../shared/adaptiveProviderRouting";
 import { MODEL_CAPABILITY_PROFILE_VERSION } from "../shared/modelCapabilityDefaults";
-import { openDatabaseWithBackup, writeFileAtomically } from "./AtomicFileStorage";
+import { databaseChangeMarker, openDatabaseWithBackup, writeFileAtomically } from "./AtomicFileStorage";
 import { SerialTaskQueue } from "./SerialTaskQueue";
 
 type SqlValue = string | number | Uint8Array | null;
@@ -56,11 +56,16 @@ export class ProviderEvaluationStore implements vscode.Disposable {
     await vscode.workspace.fs.createDirectory(this.storageUri);
     this.dbUri = vscode.Uri.joinPath(this.storageUri, "provider-routing.sqlite");
     const SQL = await initSqlJs({ locateFile: file => require.resolve(`sql.js/dist/${file}`) });
-    await withDatabaseFileLock(this.dbUri, async () => {
+    const load = async (save: boolean) => {
       this.db = await openDatabaseWithBackup(this.dbUri!, SQL.Database);
+      const loaded = databaseChangeMarker(this.db);
       this.migrate();
-      await this.persist();
-    });
+      // 変更がなければ起動時に書き直さない（他のプログラムがファイルを開いていると失敗するため）
+      if (save && databaseChangeMarker(this.db) !== loaded) await this.persist();
+    };
+    // 他のウィンドウが保存中（デバッガで停止中など）でも起動は止めない。読み込みだけ行い、書き込みは次の保存に任せる。
+    await withDatabaseFileLock(this.dbUri, () => load(true))
+      .catch(error => { if (error instanceof DatabaseLockBusyError) return load(false); throw error; });
   }
 
   public getSuccessfulResponseCount(): number {

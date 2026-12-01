@@ -48,7 +48,8 @@ export class ConversationCoordinator {
 
   public async restore(): Promise<void> {
     await this.cleanupFeedback();
-    await this.enforceRetentionLimit();
+    // 古い会話の整理に失敗しても起動は止めない（整理は巻き戻され、次の会話の保存時に再び行う）。
+    await this.enforceRetentionLimit().catch(error => console.error("Failed to prune old conversations during startup", error));
     const existingStream = this.resolveInitialStream();
     if (!existingStream) {
       this.host.activateContextSources?.([]);

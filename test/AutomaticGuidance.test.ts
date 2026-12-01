@@ -1639,3 +1639,15 @@ test("Phase 4: 実際の検知器の解決・再発・再解決を、履歴に�
   assert.match(second, /^resolve:/);
   assert.notEqual(second, first);
 });
+
+test("起動時に旧ナレッジの出典を補完できなかった間は、出典の分からない旧ナレッジを再利用しない", () => {
+  const driver = Object.create(NavigatorController.prototype) as { findReusableKnowledge(context: unknown): unknown[]; knowledgeBackfillPending: boolean };
+  const old = { id: "old", sourceAdviceId: "answer-1", title: "lesson", summary: "s", body: "b", status: "active", createdAt: "", updatedAt: "" };
+  const fresh = { id: "new", referenceSourceIds: [], title: "lesson", summary: "s", body: "b", status: "active", createdAt: "", updatedAt: "" };
+  Object.assign(driver, { knowledgeStore: { findReusable: (_context: unknown, _limit: number, filter: (item: unknown) => boolean) => [old, fresh].filter(filter) },
+    connectionService: { getConnectedModel: () => ({ providerId: "copilot", modelId: "gpt" }) } });
+  driver.knowledgeBackfillPending = true;
+  assert.deepEqual(driver.findReusableKnowledge({}).map(item => (item as { id: string }).id), ["new"]);
+  driver.knowledgeBackfillPending = false;
+  assert.deepEqual(driver.findReusableKnowledge({}).map(item => (item as { id: string }).id), ["old", "new"]);
+});

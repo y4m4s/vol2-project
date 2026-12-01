@@ -1,10 +1,10 @@
-import { withDatabaseFileLock } from "./DatabaseFileLock";
+import { DatabaseLockBusyError, withDatabaseFileLock } from "./DatabaseFileLock";
 import { conversationDestination } from "../shared/conversationTransmission";
 import * as path from "path";
 import * as vscode from "vscode";
 import { randomUUID } from "node:crypto";
 import { AiProviderId, GuidanceContext } from "../shared/types";
-import { openDatabaseWithBackup, writeFileAtomically } from "./AtomicFileStorage";
+import { databaseChangeMarker, openDatabaseWithBackup, writeFileAtomically } from "./AtomicFileStorage";
 import { escapeKnowledgeLikePattern, normalizeKnowledgeSearchText } from "./KnowledgeSearch";
 import { SerialTaskQueue } from "./SerialTaskQueue";
 
@@ -92,12 +92,18 @@ export class KnowledgeStore implements vscode.Disposable {
       locateFile: (file) => require.resolve(`sql.js/dist/${file}`)
     });
 
-    await withDatabaseFileLock(this.dbUri, async () => {
+    const load = async (save: boolean) => {
       this.db = await openDatabaseWithBackup(this.dbUri!, SQL.Database);
+      const loaded = databaseChangeMarker(this.db);
       this.migrate();
       this.invalidateCache();
-      await this.persist();
-    });
+      // 変更がなければ起動時に書き直さない（他のプログラムがファイルを開いていると失敗するため）
+      if (save && databaseChangeMarker(this.db) !== loaded) await this.persist();
+    };
+    // 他のウィンドウが保存中（デバッガで停止中など）でも起動は止めない。読み込みだけ行い、
+    // 書き込みは次の保存に任せる（保存は排他を取り直し、ディスクの最新を読み直してから行う）。
+    await withDatabaseFileLock(this.dbUri, () => load(true))
+      .catch(error => { if (error instanceof DatabaseLockBusyError) return load(false); throw error; });
   }
 
   /**

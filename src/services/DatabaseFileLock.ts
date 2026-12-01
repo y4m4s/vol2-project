@@ -39,9 +39,14 @@ export async function withDatabaseFileLock<T>(uri: vscode.Uri | undefined, task:
       try { return await task(); }
       finally { await new Promise<void>((accept, reject) => server.close(error => error ? reject(error) : accept())); }
     }
-    if (Date.now() >= deadline) throw new Error("共有データの保存が使用中です。しばらく待って再実行してください。");
+    if (Date.now() >= deadline) throw new DatabaseLockBusyError();
     await new Promise(accept => setTimeout(accept, 25));
   }
+}
+
+/** 待機の上限（10秒）までに排他を取れなかった（他のウィンドウが保存中、デバッガで停止中など） */
+export class DatabaseLockBusyError extends Error {
+  public constructor() { super("共有データの保存が使用中です。しばらく待って再実行してください。"); this.name = "DatabaseLockBusyError"; }
 }
 
 /**
@@ -105,7 +110,7 @@ export async function withLeasedDatabaseFileLock<T>(uri: vscode.Uri | undefined,
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       await recoverAbandonedLock(path);
-      if (Date.now() >= deadline) throw new Error("共有データの保存が使用中です。しばらく待って再実行してください。");
+      if (Date.now() >= deadline) throw new DatabaseLockBusyError();
       await new Promise(resolve => setTimeout(resolve, 25));
       continue;
     }

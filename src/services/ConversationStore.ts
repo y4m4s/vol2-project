@@ -18,7 +18,7 @@ import {
 import type { ConversationRoutingPreference, RoutingTaskPurpose } from "../shared/types";
 import { isSlashCommand } from "../shared/skills";
 import { parseAutomaticFocus } from "../shared/automaticGuidance";
-import { openDatabaseWithBackup, writeFileAtomically } from "./AtomicFileStorage";
+import { databaseChangeMarker, openDatabaseWithBackup, writeFileAtomically } from "./AtomicFileStorage";
 import { SerialTaskQueue } from "./SerialTaskQueue";
 import { validateMemorySummary, type MemorySummaryItem } from "./ConversationMemory";
 import type { ContextSource } from "../shared/referenceContext";
@@ -140,9 +140,11 @@ export class ConversationStore implements vscode.Disposable {
     });
 
     this.db = await openDatabaseWithBackup(this.dbUri, SQL.Database);
+    const loaded = databaseChangeMarker(this.db);
     this.migrate();
     this.deleteEmptyStreamsInMemory();
-    await this.persist();
+    // 変更がなければ起動時に書き直さない（他のプログラムがファイルを開いていると失敗するため）
+    if (databaseChangeMarker(this.db) !== loaded) await this.persist();
   }
 
   public list(): ConversationStreamListItem[] {
