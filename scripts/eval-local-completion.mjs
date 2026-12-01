@@ -40,8 +40,9 @@ if (values.provider === "lmStudio" && !["auto", "none", "high"].includes(values[
 }
 const repeats = Number(values.repeat);
 if (!Number.isInteger(repeats) || repeats < 1 || repeats > 10) throw new Error("repeat must be 1..10");
-if (!["completion", "automatic"].includes(values.suite)) throw new Error("suite must be completion or automatic");
-const selected = (values.suite === "automatic" ? SCENARIOS.filter(s => s.id.startsWith("automatic-")) : TASK_COMPLETION_SCENARIOS)
+if (!["completion", "automatic", "comparison"].includes(values.suite)) throw new Error("suite must be completion, automatic or comparison");
+const selected = (values.suite === "automatic" ? SCENARIOS.filter(s => s.id.startsWith("automatic-"))
+  : values.suite === "comparison" ? SCENARIOS.filter(s => s.id.startsWith("comparison-")) : TASK_COMPLETION_SCENARIOS)
   .filter(s => s.id.includes(values.filter))
   .map(s => values.depth ? { ...s, input: { ...s.input, assistanceDepth: values.depth } } : s);
 if (values.depth && !["low", "high"].includes(values.depth)) throw new Error("Invalid depth");
@@ -88,12 +89,12 @@ const report = await runLive(scenarios, async (_messages, scenario) => {
       scenario.input.context.activeFilePath ? [scenario.input.context.activeFilePath] : []);
     attempts.push(response);
     reasoningChars.push(client.lastReasoningChars);
-    const validation = validateGuidanceResponse(undefined, response.text, guidanceResponseValidationOptions(scenario.input));
+    const validation = validateGuidanceResponse(scenario.input.slashCommand, response.text, guidanceResponseValidationOptions(scenario.input));
     if (validation.ok || response.finishReason === "length" || attempt === 1) break;
-    request = { ...request, systemPrompt: buildGuidanceFormatRepairPrompt(messages.systemPrompt, validation.reason, "always") };
+    request = { ...request, systemPrompt: buildGuidanceFormatRepairPrompt(messages.systemPrompt, validation.reason, scenario.input.kind) };
   }
   const last = attempts.at(-1);
-  const visible = validateGuidanceResponse(undefined, last.text, guidanceResponseValidationOptions(scenario.input));
+  const visible = validateGuidanceResponse(scenario.input.slashCommand, last.text, guidanceResponseValidationOptions(scenario.input));
   responses.push({ id: scenario.id, durationMs: Math.round(performance.now() - started), attempts, reasoningChars, visible });
   console.log(`${scenario.id} [${visible.ok ? visible.outcome : "invalid"}]: ${last.text}`);
   if (last.finishReason === "length") throw new Error("Output limit reached");

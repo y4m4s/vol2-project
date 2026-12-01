@@ -99,6 +99,7 @@
     "test/AutomaticGuidance.test.ts",
     "test/ConnectionService.test.ts",
     "test/EvalRunner.test.ts",
+    "test/ComparisonEval.test.ts",
     "src/shared/learningProfile.ts",
     "src/shared/languageConcepts.ts",
     "src/services/ComparisonPolicy.ts",

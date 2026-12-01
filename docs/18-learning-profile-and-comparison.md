@@ -141,13 +141,14 @@ NaviCom Diagnostics に次を記録する。質問文・コード・診断メッ
 | プロンプト・送信予定 | `src/services/PromptBuilder.ts`、`src/services/RequestPlanTransmission.ts` |
 | スキル | `src/shared/skills.ts`（`/compare`） |
 | UI・メッセージ | `LearningProfileSettings.tsx`、`SettingsSelect.tsx`、`SettingTitle.tsx`、`LearningSuggestionChip.tsx`、`s06-settings.tsx`、`s04-conversation.tsx`、`src/shared/messages.ts`、`src/views/NavigatorViewProvider.ts` |
-| テスト | `test/ComparisonPolicy.test.ts`（設計書の C1〜C24 と動作表の全セル）、`test/LearningProfile.test.ts` |
+| テスト | `test/ComparisonPolicy.test.ts`（設計書の C1〜C24 と動作表の全セル）、`test/LearningProfile.test.ts`、`test/ComparisonEval.test.ts`（評価の判定） |
+| 回答の品質評価 | `src/eval/comparisonScenarios.ts`（設計書 §9.2 の12ケース）。`npm run eval` でプロンプトを、`npm run compile:ext` の後 `node scripts/eval-local-completion.mjs --suite comparison --model <モデル>` でローカルLLMの回答を検査する。拡張機能の開発者用ライブ評価コマンドでも実行される |
 
 ## 次の段階へ進む前の確認
 
 - 実機で `suggest` / `auto` を使い、提案・比較が役立つ場面で出るか、不要な場面で出ていないかを確認する（Diagnostics の `learning_profile_comparison` と `learning_profile_suggestion_shown`）
 - 提案チップの表示回数・クリック・「今後出さない」の割合を見て、提案が多すぎないかを確かめる
-- 概念カタログの対応の説明に誤りがないか、回答と合わせて確認する
+- 概念カタログの対応の説明に誤りがないか、回答と合わせて確認する。回答の品質は比較説明の評価ケース（上の表の「回答の品質評価」）で、使うモデルごとに確かめる。自動判定は語の有無による簡易な検査なので、不合格の回答と合格の回答の一部は本文を読んで確かめる
 - 「文字列と数値の扱い」を有効にするかは、評価（設計書 C11・C12）で決める
 
 つまずいたときの支援は、別の設定 `stuckInterventionEnabled`（既定オフ）で有効にする。記録のみの利用も継続できる（[Phase 3b](20-stuck-interventions.md)）。
