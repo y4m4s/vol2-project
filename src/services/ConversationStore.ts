@@ -18,9 +18,11 @@ import {
 import type { ConversationRoutingPreference, RoutingTaskPurpose } from "../shared/types";
 import { isSlashCommand } from "../shared/skills";
 import { parseAutomaticFocus } from "../shared/automaticGuidance";
-import { openDatabaseWithBackup, writeFileAtomically } from "./AtomicFileStorage";
+import { databaseChangeMarker, openDatabaseWithBackup, writeFileAtomically } from "./AtomicFileStorage";
 import { SerialTaskQueue } from "./SerialTaskQueue";
 import { validateMemorySummary, type MemorySummaryItem } from "./ConversationMemory";
+import type { ContextSource } from "../shared/referenceContext";
+import { isContextSource } from "./ContextSourceRegistry";
 
 type SqlValue = string | number | Uint8Array | null;
 type SqlParams = SqlValue[] | Record<string, SqlValue>;
@@ -65,6 +67,7 @@ export interface ConversationStreamRecord {
   updatedAt: string;
   entries: ConversationEntry[];
   additionalContext?: string;
+  contextSources?: ContextSource[];
   revision: number;
 }
 
@@ -137,9 +140,11 @@ export class ConversationStore implements vscode.Disposable {
     });
 
     this.db = await openDatabaseWithBackup(this.dbUri, SQL.Database);
+    const loaded = databaseChangeMarker(this.db);
     this.migrate();
     this.deleteEmptyStreamsInMemory();
-    await this.persist();
+    // 変更がなければ起動時に書き直さない（他のプログラムがファイルを開いていると失敗するため）
+    if (databaseChangeMarker(this.db) !== loaded) await this.persist();
   }
 
   public list(): ConversationStreamListItem[] {
@@ -151,6 +156,7 @@ export class ConversationStore implements vscode.Disposable {
             FROM conversation_entries AS entries
            WHERE entries.stream_id = streams.id
         )
+           OR (streams.context_sources_json IS NOT NULL AND streams.context_sources_json <> '[]')
         ORDER BY streams.updated_at DESC`
     );
   }
@@ -175,6 +181,7 @@ export class ConversationStore implements vscode.Disposable {
       updatedAt: summary.updatedAt,
       entries: this.selectEntries(id),
       additionalContext: summary.additionalContext,
+      contextSources: this.getContextSources(id),
       revision: this.selectRevision(id) ?? 0
     };
   }
@@ -192,6 +199,24 @@ export class ConversationStore implements vscode.Disposable {
 
   public listEntryIds(): string[] {
     return this.selectIds("SELECT id FROM conversation_entries", []);
+  }
+
+  public getContextSources(streamId: string): ContextSource[] {
+    const stmt = this.getDb().prepare("SELECT context_sources_json FROM conversation_streams WHERE id = ?");
+    try {
+      stmt.bind([streamId]);
+      if (!stmt.step()) return [];
+      const value = this.parseJson<unknown>(stmt.getAsObject().context_sources_json);
+      return Array.isArray(value) ? value.filter(isContextSource) : [];
+    } finally { stmt.free(); }
+  }
+
+  /** Separate from entry revisions so editing attachments cannot overwrite a pending answer. */
+  public async saveContextSources(streamId: string, sources: readonly ContextSource[]): Promise<void> {
+    await this.mutationQueue.run(async () => {
+      this.getDb().run("UPDATE conversation_streams SET context_sources_json = ? WHERE id = ?", [JSON.stringify(sources.filter(isContextSource)), streamId]);
+      await this.persist();
+    });
   }
 
   public async createStream(title = DEFAULT_CONVERSATION_STREAM_TITLE): Promise<ConversationStreamRecord> {
@@ -265,6 +290,10 @@ export class ConversationStore implements vscode.Disposable {
           ]
         );
 
+        if (nextRecord.contextSources !== undefined) {
+          this.getDb().run("UPDATE conversation_streams SET context_sources_json = ? WHERE id = ?",
+            [JSON.stringify(nextRecord.contextSources.filter(isContextSource)), nextRecord.id]);
+        }
         // 以前は毎回この会話の全エントリを削除して入れ直していた。1 メッセージ増えるたびに
         // 会話全体を書き直すことになるので、いなくなった行だけ消して残りは upsert する。
         this.deleteRemovedEntries(nextRecord.id, normalizedEntries.map((entry) => entry.id));
@@ -306,10 +335,29 @@ export class ConversationStore implements vscode.Disposable {
     });
   }
 
+  /** 削除済みの会話に対応する評価の削除を、再起動後も安全に再試行するためのIDだけのキュー。 */
+  public listPendingFeedbackDeletionIds(): string[] {
+    return this.selectIds("SELECT entry_id AS id FROM pending_feedback_deletions", []);
+  }
+
+  public async acknowledgeFeedbackDeletions(ids: readonly string[]): Promise<void> {
+    if (!ids.length) return;
+    await this.mutateDeletion(async () => {
+      this.inTransaction(() => {
+        for (let index = 0; index < ids.length; index += 200) {
+          const chunk = ids.slice(index, index + 200);
+          this.getDb().run(`DELETE FROM pending_feedback_deletions WHERE entry_id IN (${chunk.map(() => "?").join(",")})`, chunk);
+        }
+      });
+      await this.persist();
+    });
+  }
+
   public async deleteStream(id: string): Promise<boolean> {
-    return this.mutationQueue.run(async () => {
+    return this.mutateDeletion(async () => {
       const existed = Boolean(this.get(id));
       this.inTransaction(() => {
+        this.getDb().run("INSERT OR IGNORE INTO pending_feedback_deletions SELECT id FROM conversation_entries WHERE stream_id = ?", [id]);
         this.getDb().run("DELETE FROM conversation_entries WHERE stream_id = ?", [id]);
         this.getDb().run("DELETE FROM conversation_streams WHERE id = ?", [id]);
         this.getDb().run("DELETE FROM conversation_metadata WHERE key = ? AND value = ?", [ACTIVE_STREAM_KEY, id]);
@@ -320,8 +368,9 @@ export class ConversationStore implements vscode.Disposable {
   }
 
   public async deleteAllStreams(): Promise<void> {
-    await this.mutationQueue.run(async () => {
+    await this.mutateDeletion(async () => {
       this.inTransaction(() => {
+        this.getDb().run("INSERT OR IGNORE INTO pending_feedback_deletions SELECT id FROM conversation_entries");
         this.getDb().run("DELETE FROM conversation_entries");
         this.getDb().run("DELETE FROM conversation_streams");
         this.getDb().run("DELETE FROM conversation_metadata");
@@ -331,7 +380,7 @@ export class ConversationStore implements vscode.Disposable {
   }
 
   public async pruneToLimit(maxStreams: number): Promise<ConversationPruneResult> {
-    return this.mutationQueue.run(async () => {
+    return this.mutateDeletion(async () => {
       const limit = Math.max(0, Math.floor(maxStreams));
       const stmt = this.getDb().prepare(
         "SELECT id FROM conversation_streams ORDER BY updated_at DESC LIMIT -1 OFFSET ?"
@@ -354,6 +403,7 @@ export class ConversationStore implements vscode.Disposable {
             `SELECT id FROM conversation_entries WHERE stream_id IN (${placeholders})`,
             chunk
           ));
+          this.getDb().run(`INSERT OR IGNORE INTO pending_feedback_deletions SELECT id FROM conversation_entries WHERE stream_id IN (${placeholders})`, chunk);
           this.getDb().run(
             `DELETE FROM conversation_entries WHERE stream_id IN (${placeholders})`,
             chunk
@@ -372,6 +422,20 @@ export class ConversationStore implements vscode.Disposable {
       });
       await this.persist();
       return { streamIds: removedStreamIds, entryIds: removedEntryIds };
+    });
+  }
+
+  /** 会話の削除と再試行IDの永続化は一緒に成功させ、保存失敗時はメモリも巻き戻す。 */
+  private mutateDeletion<T>(task: () => Promise<T>): Promise<T> {
+    return this.mutationQueue.run(async () => {
+      const db = this.getDb(), previous = db.export();
+      try { return await task(); }
+      catch (error) {
+        const Database = db.constructor as new (data: Uint8Array) => SqlJsDatabase;
+        this.db = new Database(previous);
+        db.close();
+        throw error;
+      }
     });
   }
 
@@ -451,6 +515,8 @@ export class ConversationStore implements vscode.Disposable {
       CREATE INDEX IF NOT EXISTS idx_conversation_entries_stream_order
         ON conversation_entries(stream_id, entry_order);
 
+      CREATE TABLE IF NOT EXISTS pending_feedback_deletions (entry_id TEXT PRIMARY KEY);
+
       CREATE TABLE IF NOT EXISTS conversation_metadata (
         key TEXT PRIMARY KEY,
         value TEXT
@@ -460,6 +526,7 @@ export class ConversationStore implements vscode.Disposable {
     this.ensureColumn("conversation_streams", "additional_context", "TEXT");
     this.ensureColumn("conversation_streams", "revision", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("conversation_streams", "routing_json", "TEXT");
+    this.ensureColumn("conversation_streams", "context_sources_json", "TEXT");
     this.ensureColumn("conversation_entries", "assistance_depth", "TEXT");
     this.ensureColumn("conversation_entries", "slash_command", "TEXT");
     this.ensureColumn("conversation_entries", "slash_command_scope", "TEXT");
@@ -501,7 +568,7 @@ export class ConversationStore implements vscode.Disposable {
   private deleteEmptyStreamsInMemory(): void {
     this.getDb().run(
       `DELETE FROM conversation_streams
-        WHERE NOT EXISTS (
+        WHERE (context_sources_json IS NULL OR context_sources_json = '[]') AND NOT EXISTS (
           SELECT 1
             FROM conversation_entries
            WHERE conversation_entries.stream_id = conversation_streams.id

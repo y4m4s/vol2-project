@@ -1,3 +1,5 @@
+import { DatabaseLockBusyError, withDatabaseFileLock } from "./DatabaseFileLock";
+import { LearningHistory } from "./LearningHistory";
 import * as vscode from "vscode";
 import { randomUUID } from "node:crypto";
 import {
@@ -9,7 +11,7 @@ import {
 } from "../shared/types";
 import { collectFeedbackTendency, type FeedbackTendencyCandidate } from "../shared/feedback";
 import { SerialTaskQueue } from "./SerialTaskQueue";
-import { openDatabaseWithBackup, writeFileAtomically } from "./AtomicFileStorage";
+import { databaseChangeMarker, openDatabaseWithBackup, writeFileAtomically } from "./AtomicFileStorage";
 
 type SqlValue = string | number | Uint8Array | null;
 type SqlParams = SqlValue[] | Record<string, SqlValue>;
@@ -55,6 +57,10 @@ export class FeedbackStore implements vscode.Disposable {
   private dbUri?: vscode.Uri;
   private readonly mutationQueue = new SerialTaskQueue();
 
+  public readonly learningHistory = new LearningHistory(() => this.getDb(), task => this.mutate(async () => {
+    task(); await this.persist();
+  }));
+
   public constructor(private readonly storageUri: vscode.Uri) {}
 
   public async initialize(): Promise<void> {
@@ -65,16 +71,24 @@ export class FeedbackStore implements vscode.Disposable {
       locateFile: (file) => require.resolve(`sql.js/dist/${file}`)
     });
 
-    this.db = await openDatabaseWithBackup(this.dbUri, SQL.Database);
-    this.migrate();
-    await this.persist();
+    const load = async (save: boolean) => {
+      this.db = await openDatabaseWithBackup(this.dbUri!, SQL.Database);
+      const loaded = databaseChangeMarker(this.db);
+      this.migrate();
+      this.learningHistory.initializeSchema();
+      // 変更がなければ起動時に書き直さない（他のプログラムがファイルを開いていると失敗するため）
+      if (save && databaseChangeMarker(this.db) !== loaded) await this.persist();
+    };
+    // 他のウィンドウが保存中（デバッガで停止中など）でも起動は止めない。読み込みだけ行い、書き込みは次の保存に任せる。
+    await withDatabaseFileLock(this.dbUri, () => load(true))
+      .catch(error => { if (error instanceof DatabaseLockBusyError) return load(false); throw error; });
   }
 
   public async saveFeedback(
     input: AdviceFeedbackInput,
     meta: AdviceFeedbackMeta
   ): Promise<string> {
-    return this.mutationQueue.run(async () => {
+    return this.mutate(async () => {
       const existingId = this.findFeedbackId(input.conversationEntryId);
       const now = new Date().toISOString();
       const reasonsJson = JSON.stringify(input.reasons);
@@ -145,7 +159,7 @@ export class FeedbackStore implements vscode.Disposable {
     const ids = [...new Set(conversationEntryIds.filter((id) => id.trim().length > 0))];
     if (ids.length === 0) return;
 
-    await this.mutationQueue.run(async () => {
+    await this.mutate(async () => {
       for (let index = 0; index < ids.length; index += 200) {
         const chunk = ids.slice(index, index + 200);
         this.getDb().run(
@@ -158,7 +172,7 @@ export class FeedbackStore implements vscode.Disposable {
   }
 
   public async deleteAll(): Promise<void> {
-    await this.mutationQueue.run(async () => {
+    await this.mutate(async () => {
       this.getDb().run("DELETE FROM advice_feedback");
       await this.persist();
     });
@@ -348,6 +362,30 @@ export class FeedbackStore implements vscode.Disposable {
     const normalized = value?.replace(/\r\n/g, "\n").trim();
     return normalized ? normalized : undefined;
   }
+
+  /** 他ウィンドウの保存を取り込んでから変更する。失敗した変更はメモリにも残さない。 */
+  private mutate<T>(task: () => Promise<T>): Promise<T> {
+    return this.mutationQueue.run(() => withDatabaseFileLock(this.dbUri, async () => {
+      if (this.dbUri) {
+        const current = this.getDb();
+        const Database = current.constructor as new (data?: Uint8Array) => SqlJsDatabase;
+        this.db = await openDatabaseWithBackup(this.dbUri, Database);
+        current.close();
+
+      }
+      const db = this.getDb(), previous = db.export();
+      try { return await task(); }
+      catch (error) {
+        const Database = db.constructor as new (data?: Uint8Array) => SqlJsDatabase;
+        this.db = new Database(previous);
+        db.close();
+
+        throw error;
+      }
+    }));
+  }
+
+  public refresh(): Promise<void> { return this.mutate(async () => {}); }
 
   private async persist(): Promise<void> {
     if (!this.dbUri) {

@@ -16,7 +16,7 @@ export interface FeedbackCoordinatorHost {
   navigateBack(): void;
   createGuidanceCard(entry: ConversationEntry): GuidanceCard;
   persistConversation(): Promise<void>;
-  onFeedbackSaved?(entry: ConversationEntry, rating: FeedbackRating): Promise<void>;
+  onFeedbackSaved?(entry: ConversationEntry, rating: FeedbackRating, reasons: FeedbackReason[]): Promise<void>;
 }
 
 export class FeedbackCoordinator {
@@ -126,7 +126,7 @@ export class FeedbackCoordinator {
           slashCommand: entry.slashCommand
         }
       );
-      try { await this.host.onFeedbackSaved?.(entry, input.rating); }
+      try { await this.host.onFeedbackSaved?.(entry, input.rating, input.reasons); }
       catch (error) { console.error("Failed to persist routing feedback", error); }
       return feedbackId;
     } catch (error) {

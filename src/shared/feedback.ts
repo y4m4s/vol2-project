@@ -12,6 +12,7 @@ export const GOOD_FEEDBACK_REASONS: readonly GoodFeedbackReason[] = [
   "well_structured",
   "right_depth",
   "guided_thinking",
+  "comparison_helpful",
   "other"
 ];
 
@@ -20,6 +21,7 @@ export const BAD_FEEDBACK_REASONS: readonly BadFeedbackReason[] = [
   "off_topic",
   "gives_answer",
   "too_vague",
+  "comparison_unhelpful",
   "other"
 ];
 
@@ -92,4 +94,9 @@ export function collectFeedbackTendency(
   }
 
   return result;
+}
+
+/** 比較の記録がない回答では、比較専用の理由を表示・採用しない。 */
+export function applicableFeedbackReasons<T extends { value: FeedbackReason }>(options: readonly T[], hasComparison: boolean): T[] {
+  return options.filter(option => hasComparison || (option.value !== "comparison_helpful" && option.value !== "comparison_unhelpful"));
 }

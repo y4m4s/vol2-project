@@ -1,9 +1,10 @@
+import { DatabaseLockBusyError, withDatabaseFileLock } from "./DatabaseFileLock";
 import * as vscode from "vscode";
 import { randomUUID } from "node:crypto";
 import type { AiProviderId, FeedbackRating, RoutingTaskProfile, RoutingTaskPurpose } from "../shared/types";
 import type { RoutingObservedStats } from "../shared/adaptiveProviderRouting";
 import { MODEL_CAPABILITY_PROFILE_VERSION } from "../shared/modelCapabilityDefaults";
-import { openDatabaseWithBackup, writeFileAtomically } from "./AtomicFileStorage";
+import { databaseChangeMarker, openDatabaseWithBackup, writeFileAtomically } from "./AtomicFileStorage";
 import { SerialTaskQueue } from "./SerialTaskQueue";
 
 type SqlValue = string | number | Uint8Array | null;
@@ -55,9 +56,16 @@ export class ProviderEvaluationStore implements vscode.Disposable {
     await vscode.workspace.fs.createDirectory(this.storageUri);
     this.dbUri = vscode.Uri.joinPath(this.storageUri, "provider-routing.sqlite");
     const SQL = await initSqlJs({ locateFile: file => require.resolve(`sql.js/dist/${file}`) });
-    this.db = await openDatabaseWithBackup(this.dbUri, SQL.Database);
-    this.migrate();
-    await this.persist();
+    const load = async (save: boolean) => {
+      this.db = await openDatabaseWithBackup(this.dbUri!, SQL.Database);
+      const loaded = databaseChangeMarker(this.db);
+      this.migrate();
+      // 変更がなければ起動時に書き直さない（他のプログラムがファイルを開いていると失敗するため）
+      if (save && databaseChangeMarker(this.db) !== loaded) await this.persist();
+    };
+    // 他のウィンドウが保存中（デバッガで停止中など）でも起動は止めない。読み込みだけ行い、書き込みは次の保存に任せる。
+    await withDatabaseFileLock(this.dbUri, () => load(true))
+      .catch(error => { if (error instanceof DatabaseLockBusyError) return load(false); throw error; });
   }
 
   public getSuccessfulResponseCount(): number {
@@ -87,7 +95,7 @@ export class ProviderEvaluationStore implements vscode.Disposable {
   }
 
   public async recordSuccess(key: ProviderEvaluationKey, latencyMs: number, formatRepaired: boolean, countLearning = true): Promise<void> {
-    await this.mutationQueue.run(async () => {
+    await this.mutate(async () => {
       this.inTransaction(() => {
         this.ensureStatsRow(key);
         this.getDb().run(`UPDATE routing_model_stats SET success_count = success_count + 1,
@@ -105,7 +113,7 @@ export class ProviderEvaluationStore implements vscode.Disposable {
   }
 
   public async recordFailure(key: ProviderEvaluationKey, timedOut: boolean, formatFailed = false): Promise<void> {
-    await this.mutationQueue.run(async () => {
+    await this.mutate(async () => {
       this.ensureStatsRow(key);
       this.getDb().run(`UPDATE routing_model_stats SET request_failure_count = request_failure_count + 1,
         timeout_count = timeout_count + ?, format_failure_count = format_failure_count + ?, updated_at = ?
@@ -117,7 +125,7 @@ export class ProviderEvaluationStore implements vscode.Disposable {
 
   public async recordFeedback(entryId: string, key: ProviderEvaluationKey, rating: FeedbackRating): Promise<void> {
     if (!entryId.trim()) return;
-    await this.mutationQueue.run(async () => {
+    await this.mutate(async () => {
       const previous = this.getFeedback(entryId);
       this.inTransaction(() => {
         if (previous) this.adjustFeedback(previous.key, previous.rating, -1);
@@ -136,7 +144,7 @@ export class ProviderEvaluationStore implements vscode.Disposable {
   }
 
   public async recordDecision(record: RoutingDecisionRecord): Promise<void> {
-    await this.mutationQueue.run(async () => {
+    await this.mutate(async () => {
       this.getDb().run(`INSERT INTO routing_decisions
         (id, conversation_id, task_purpose, complexity, previous_provider_id, selected_provider_id,
          action, reason_code, score_delta, created_at)
@@ -229,6 +237,30 @@ export class ProviderEvaluationStore implements vscode.Disposable {
     try { return stmt.step() ? finiteInteger(stmt.getAsObject().user_version) : 0; }
     finally { stmt.free(); }
   }
+
+  /** 他ウィンドウの保存を取り込んでから変更する。失敗した変更はメモリにも残さない。 */
+  private mutate<T>(task: () => Promise<T>): Promise<T> {
+    return this.mutationQueue.run(() => withDatabaseFileLock(this.dbUri, async () => {
+      if (this.dbUri) {
+        const current = this.getDb();
+        const Database = current.constructor as new (data?: Uint8Array) => SqlJsDatabase;
+        this.db = await openDatabaseWithBackup(this.dbUri, Database);
+        current.close();
+
+      }
+      const db = this.getDb(), previous = db.export();
+      try { return await task(); }
+      catch (error) {
+        const Database = db.constructor as new (data?: Uint8Array) => SqlJsDatabase;
+        this.db = new Database(previous);
+        db.close();
+
+        throw error;
+      }
+    }));
+  }
+
+  public refresh(): Promise<void> { return this.mutate(async () => {}); }
 
   private async persist(): Promise<void> {
     if (!this.dbUri) throw new Error("Provider evaluation store is not initialized.");

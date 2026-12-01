@@ -1,3 +1,4 @@
+import { assertConversationDestination, conversationDestination } from "../../shared/conversationTransmission";
 import * as vscode from "vscode";
 import type { ConversationEntry, NavigatorSettings } from "../../shared/types";
 import type { ConnectedProviderModel, ConnectionService } from "../../services/ConnectionService";
@@ -43,7 +44,9 @@ export class ConversationMemoryCoordinator {
   public preview(settings: NavigatorSettings, entries: ConversationEntry[], stream?: string): string | undefined {
     const model = this.connection.getConnectedModel();
     if (!model) return undefined;
+
     try {
+      assertConversationDestination(entries.filter(entry => entry.transmissionClass !== "excluded"), conversationDestination(model));
       return assembleConversationMemory(filterConversationSources(entries, [...settings.protectedExcludedGlobs, ...settings.excludedGlobs]),
         model.providerId, Math.floor(deriveModelProfile(model.profileSource).contextBudget * 3 * 0.35),
         stream ? this.store.getMemory?.(stream)?.items : undefined).text;
@@ -54,6 +57,7 @@ export class ConversationMemoryCoordinator {
     entries = filterConversationSources(entries, [...settings.protectedExcludedGlobs, ...settings.excludedGlobs]);
     const active = this.connection.getConnectedModel();
     if (!active) return "";
+    assertConversationDestination(entries.filter(entry => entry.transmissionClass !== "excluded"), conversationDestination(active));
     const profile = deriveModelProfile(active.profileSource);
     const budget = Math.floor(profile.contextBudget * 3 * 0.35);
     // Check transfer policy before any optional cloud compression call.
@@ -116,6 +120,7 @@ export class ConversationMemoryCoordinator {
     try {
       // The explicit command may bypass the automatic length threshold, but it
       // must never bypass the localOnly/cloud transmission boundary.
+      assertConversationDestination(filtered.filter(entry => entry.transmissionClass !== "excluded"), conversationDestination(model));
       assembleConversationMemory(filtered, model.providerId, Number.MAX_SAFE_INTEGER);
     } catch (error) {
       const reason = error instanceof Error ? error.message : "この会話は選択した接続先へ送信できません。";
@@ -140,6 +145,8 @@ export class ConversationMemoryCoordinator {
     minimumNewEntries: number,
     trigger: "automatic" | "commandLocal" | "commandWithoutLocal"
   ): Promise<CompactionRunResult> {
+    try { assertConversationDestination(entries.filter(entry => entry.transmissionClass !== "excluded"), conversationDestination(model)); }
+    catch (error) { return { status: "blocked", reason: (error as Error).message }; }
     const source = new vscode.CancellationTokenSource();
     const listener = cancellation?.onCancellationRequested?.(() => source.cancel());
     if (cancellation?.isCancellationRequested) source.cancel();

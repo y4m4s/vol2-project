@@ -16,7 +16,14 @@ export class OrcaRouterCredentialStore {
   public constructor(private readonly secrets: vscode.SecretStorage) {}
 
   public async initialize(): Promise<void> {
-    this.configured = Boolean(await this.getApiKey());
+    // 秘密情報の保管場所が使えない（Linux で鍵の保管庫が無効など）ときも、拡張機能の起動は止めない。
+    // 未設定として扱い、OrcaRouter を使う時点の読み込みで改めて失敗を伝える。
+    try {
+      this.configured = Boolean(await this.getApiKey());
+    } catch (error) {
+      this.configured = false;
+      console.warn("NaviCom could not read the OrcaRouter API key from SecretStorage", error instanceof Error ? error.name : "unknown");
+    }
   }
 
   public isConfigured(): boolean {

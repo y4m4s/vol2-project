@@ -46,3 +46,12 @@ test("OrcaRouter形式でないキーをSecretStorageへ保存しない", async 
   await assert.rejects(() => credentials.storeApiKey("invalid-key"));
   assert.equal(values.size, 0);
 });
+
+test("SecretStorageを読めなくても起動を止めず、未設定として扱う（使う時点の読み込みで失敗を伝える）", async () => {
+  const storage = { get: async () => { throw new Error("keyring unavailable"); } } as unknown as vscode.SecretStorage;
+  const store = new OrcaRouterCredentialStore(storage);
+  const warn = console.warn; console.warn = () => {};
+  try { await store.initialize(); } finally { console.warn = warn; }
+  assert.equal(store.isConfigured(), false);
+  await assert.rejects(store.getApiKey(), /keyring unavailable/);
+});

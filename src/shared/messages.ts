@@ -9,8 +9,11 @@ import type {
 } from "./types";
 import { BAD_FEEDBACK_REASONS, GOOD_FEEDBACK_REASONS } from "./feedback";
 import type { AutomaticRoutingSettings } from "./types";
+import type { ReferenceAction } from "./referenceContext";
+import { isLanguageFamilyId, MAX_DISMISSED_CONCEPTS, MAX_KNOWN_LANGUAGES, type LearningProfile } from "./learningProfile";
 
 export type WebviewToExtension =
+  | ReferenceAction
   | { type: "setConversationRouting"; mode?: AutomaticRoutingSettings["mode"]; providerId?: AiProviderId }
   | { type: "testRoutingProvider"; providerId: AiProviderId }
   | { type: "setRoutingPin"; providerId?: AiProviderId }
@@ -57,7 +60,19 @@ export type WebviewToExtension =
   | { type: "resetSettings" }
   | { type: "searchKnowledge"; query: string }
   | { type: "setAdditionalContext"; additionalContext: string }
-  | { type: "setComposerActive"; active: boolean };
+  | { type: "setComposerActive"; active: boolean }
+  | { type: "clearLearningHistory" }
+  | { type: "saveLearningProfile"; profile: SaveLearningProfilePayload }
+  | { type: "acceptLearningSuggestion"; id: string }
+  | { type: "dismissLearningSuggestion"; id: string; scope: "once" | "concept" };
+
+export type SaveLearningProfilePayload = Pick<LearningProfile, "knownLanguages" | "comparisonMode"> & {
+  stuckDetectionEnabled?: boolean;
+  stuckInterventionEnabled?: boolean;
+  learningHistoryEnabled?: boolean;
+  /** 指定したときだけ置き換える（設定画面の「すべて戻す」） */
+  dismissedConcepts?: string[];
+};
 
 export interface SaveSettingsPayload {
   routing?: AutomaticRoutingSettings;
@@ -108,6 +123,19 @@ export function parseWebviewMessage(value: unknown): WebviewToExtension | undefi
   if (SIMPLE_MESSAGE_TYPES.has(value.type)) return { type: value.type } as WebviewToExtension;
 
   switch (value.type) {
+    case "addContextSource":
+      return typeof value.kind === "string" && ["rules", "adr", "document", "skill"].includes(value.kind) && typeof value.directory === "boolean" &&
+        (value.scope === "workspace" || value.scope === "global") ? value as WebviewToExtension : undefined;
+    case "removeContextSource":
+    case "configureContextSource":
+    case "selectContextDocuments":
+    case "openContextDocument":
+      return isBoundedString(value.id, 1, 200) ? value as WebviewToExtension : undefined;
+    case "setContextSourceEnabled":
+      return isBoundedString(value.id, 1, 200) && typeof value.enabled === "boolean" ? value as WebviewToExtension : undefined;
+    case "refreshContextSources":
+    case "importContextSources":
+      return { type: value.type };
     case "setConversationRouting":
       return (value.mode === undefined || ["manual", "automatic"].includes(String(value.mode))) &&
         (value.providerId === undefined || ["copilot", "orcaRouter", "ollama", "lmStudio"].includes(String(value.providerId))) ? value as WebviewToExtension : undefined;
@@ -149,7 +177,7 @@ export function parseWebviewMessage(value: unknown): WebviewToExtension | undefi
       return isBoundedString(value.id, 1, 200) && (value.rating === "good" || value.rating === "bad")
         ? value as WebviewToExtension : undefined;
     case "submitFeedback":
-      return Array.isArray(value.reasons) && value.reasons.length >= 1 && value.reasons.length <= 6 &&
+      return Array.isArray(value.reasons) && value.reasons.length >= 1 && value.reasons.length <= 7 &&
         value.reasons.every((reason) => FEEDBACK_REASONS.has(reason)) &&
         isBoundedString(value.comment, 0, 1_000) ? value as WebviewToExtension : undefined;
     case "updateKnowledge":
@@ -158,6 +186,13 @@ export function parseWebviewMessage(value: unknown): WebviewToExtension | undefi
         ? value as WebviewToExtension : undefined;
     case "saveSettings":
       return isSaveSettingsPayload(value.payload) ? value as WebviewToExtension : undefined;
+    case "acceptLearningSuggestion":
+      return isBoundedString(value.id, 1, 200) ? value as WebviewToExtension : undefined;
+    case "dismissLearningSuggestion":
+      return isBoundedString(value.id, 1, 200) && (value.scope === "once" || value.scope === "concept") ? value as WebviewToExtension : undefined;
+    case "clearLearningHistory": return { type: "clearLearningHistory" };
+    case "saveLearningProfile":
+      return isSaveLearningProfilePayload(value.profile) ? value as WebviewToExtension : undefined;
     case "searchKnowledge":
       return isBoundedString(value.query, 0, 500) ? value as WebviewToExtension : undefined;
     case "openReferencedFile":
@@ -186,6 +221,18 @@ function isSaveSettingsPayload(value: unknown): value is SaveSettingsPayload {
     isFiniteInRange(value.requestIntervalSec, 20, 180) &&
     isFiniteInRange(value.dailyTokenLimit, 0, 1_000_000) &&
     isBoundedString(value.excludeGlobs, 0, 10_000);
+}
+
+function isSaveLearningProfilePayload(value: unknown): value is SaveLearningProfilePayload {
+  if (!isRecord(value) || !Array.isArray(value.knownLanguages) || value.knownLanguages.length > MAX_KNOWN_LANGUAGES) return false;
+  const levels = new Set<unknown>([undefined, "basic", "working", "advanced"]);
+  return value.knownLanguages.every((item) => isRecord(item) && isLanguageFamilyId(item.languageId) && levels.has(item.level)) &&
+    ["off", "onRequest", "suggest", "auto"].includes(String(value.comparisonMode)) &&
+    (value.stuckDetectionEnabled === undefined || typeof value.stuckDetectionEnabled === "boolean") &&
+    (value.stuckInterventionEnabled === undefined || typeof value.stuckInterventionEnabled === "boolean") &&
+    (value.learningHistoryEnabled === undefined || typeof value.learningHistoryEnabled === "boolean") &&
+    (value.dismissedConcepts === undefined || (Array.isArray(value.dismissedConcepts) && value.dismissedConcepts.length <= MAX_DISMISSED_CONCEPTS &&
+      value.dismissedConcepts.every((item) => isBoundedString(item, 1, 100))));
 }
 
 function isRoutingSettings(value: unknown): boolean {

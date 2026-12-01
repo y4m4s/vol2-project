@@ -1,4 +1,5 @@
 import { useAutoResizeTextarea } from "../hooks/useAutoResizeTextarea";
+import { ReferenceSourceManager } from "./ReferenceSourceManager";
 
 interface AdditionalContextButtonProps {
   open: boolean;
@@ -41,7 +42,7 @@ export function AdditionalContextPanel({ id, value, disabled = false, onChange, 
       <div className="additional-context-head">
         <div className="additional-context-title">
           <span className="material-symbols-outlined">description</span>
-          追加コンテキスト
+          現在の課題・制約（追加コンテキスト）
         </div>
         <button
           type="button"
@@ -54,19 +55,19 @@ export function AdditionalContextPanel({ id, value, disabled = false, onChange, 
         </button>
       </div>
 
+      <div className="setting-desc">この内容は手動相談と自動助言の両方で使います。自動助言は会話履歴を引き継ぎません。課題が変わったら更新・削除してください。</div>
       <textarea
         ref={textareaRef}
         id={id}
         className="additional-context-input"
-        placeholder="課題文、プロダクト方針、実装で守りたい前提などを、ここに入力してください。"
+        placeholder="課題の目的・制約・未解決点を入力…"
         rows={2}
+        maxLength={10000}
         value={value}
         disabled={disabled}
         onChange={(event) => onChange(event.target.value)}
       />
-      <div className="additional-context-note">
-        変更内容は次回の質問・自動助言から反映されます。
-      </div>
+      <ReferenceSourceManager disabled={disabled} />
     </div>
   );
 }
