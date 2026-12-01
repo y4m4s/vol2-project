@@ -11,7 +11,8 @@
 
 ## 有効・無効
 
-- 学習プロファイルの `stuckDetectionEnabled`（既定 `true`）。設定画面の学習プロファイル節「つまずきの検知（試験中）」で「記録する／記録しない」を切り替える
+- 設定画面の学習プロファイル節「つまずいたときの支援（試験中）」で、検知と支援をまとめて切り替える（既定は「使わない」）。保存値の `stuckDetectionEnabled` と `stuckInterventionEnabled` は常に同じ値にする
+- 当初は記録だけを行うシャドーモード（検知オン・支援オフ）を既定にしていたが、設定を1つにまとめたため、記録だけの状態はなくした。以前の保存値は、支援まで有効にしていた場合だけオンとして引き継ぎ、記録のみ（以前の既定）はオフにする
 - 無効にすると、イベントの購読を止め、メモリ上の追跡状態をすべて捨てる。切り替えは `stuck_detection_toggled` として記録する
 - 追跡を始めた後に除外パターンへ追加したファイルは、次の評価（タイマーを含む）か設定の保存の時点で状態を捨て、以後は記録しない
 - 除外パターンに一致するファイル、ワークスペース外のファイル、保存されていない文書など `file` 以外のスキームの文書は追跡しない
@@ -59,7 +60,7 @@ NaviCom Diagnostics に次を記録する。コード・診断メッセージ・
 
 ## 3b へ進む前の確認
 
-1. 普段の作業でしばらく記録を有効にし、`stuck_assessment` の `to: "Struggling"` の行を拾う。`node scripts/summarize-stuck-log.mjs` で、VS Code の既定のログフォルダから NaviCom Diagnostics のログを探し、Watching・Struggling への遷移を根拠ごとに集計して、振り返り用の表（Markdown）を出力できる。保存しておいたログのファイルやフォルダを引数に渡してもよい。出力するのは `stuck_*` の記録の項目だけである
+1. 普段の作業でしばらく「つまずいたときの支援」を有効にし、`stuck_assessment` の `to: "Struggling"` の行を拾う。`node scripts/summarize-stuck-log.mjs` で、VS Code の既定のログフォルダから NaviCom Diagnostics のログを探し、Watching・Struggling への遷移を根拠ごとに集計して、振り返り用の表（Markdown）を出力できる。保存しておいたログのファイルやフォルダを引数に渡してもよい。出力するのは `stuck_*` の記録の項目だけである
    - VS Code は古いログのフォルダを消す（確認した環境では直近10セッション分だけが残っていた）。校正に使うログは、数日ごとに別の場所へ写しておく
 2. それぞれについて、その時点で実際につまずいていたかを振り返り、当たり・外れを付ける。`groups` と `durationSec` を見ると、どの群が効いたかがわかる
 3. 外れが多い群があれば、その群の閾値（`STUCK_HEURISTICS`）を調整する。特に、A と C が同じ編集で同時に成立する重なり（設計書 §4.4）が誤検知の原因になっていないかを確認する
@@ -76,4 +77,4 @@ NaviCom Diagnostics に次を記録する。コード・診断メッセージ・
 | 設定 | `src/shared/learningProfile.ts`（`stuckDetectionEnabled`）、`LearningProfileSettings.tsx`、`s06-settings.tsx` |
 | テスト | `test/StuckSignalTracker.test.ts`（設計書のシナリオ S1〜S20 のうちロジックで確かめられるもの、減衰・ヒステリシス、性能）、`test/StuckDetectionCoordinator.test.ts`（記録の内容、有効・無効、除外） |
 
-Phase 3b では、この検知結果を使う任意の支援を追加した。`stuckInterventionEnabled` を有効にしない限り、この文書どおり記録のみで動く。詳細は [20. つまずき時の支援](20-stuck-interventions.md)。
+Phase 3b では、この検知結果を使う支援を追加した。設定を1つにまとめたため、検知を有効にすると支援も動く。詳細は [20. つまずき時の支援](20-stuck-interventions.md)。

@@ -738,7 +738,7 @@ function toLearningProfileDraft(profile?: LearningProfileDraft): LearningProfile
   return {
     knownLanguages: source.knownLanguages.map((item) => item.level ? { languageId: item.languageId, level: item.level } : { languageId: item.languageId }),
     comparisonMode: source.comparisonMode,
-    stuckDetectionEnabled: source.stuckDetectionEnabled ?? true,
+    stuckDetectionEnabled: source.stuckDetectionEnabled ?? false,
     stuckInterventionEnabled: source.stuckInterventionEnabled ?? false,
     learningHistoryEnabled: source.learningHistoryEnabled ?? false
   };

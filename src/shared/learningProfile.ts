@@ -30,11 +30,11 @@ export interface LearningProfile {
   /** 「この内容では今後出さない」を選んだ概念。キーは `${学習中の言語}:${概念ID}` */
   dismissedConcepts: string[];
   /**
-   * つまずきの記録（Phase 3a・シャドーモード）。編集・診断の様子からつまずきの兆候を推定し、
-   * NaviCom Diagnostics にだけ記録する。表示や AI への送信はしない
+   * つまずきの検知（ローカル）。設定画面では「つまずいたときの支援」の1つの切り替えで、
+   * stuckInterventionEnabled と常に同じ値にする（記録だけの状態は持たない）。既定オフ
    */
   stuckDetectionEnabled: boolean;
-  /** Phase 3b の提案・再判定。記録だけの既存設定を維持するため既定は false */
+  /** つまずいたときの支援（提案・再判定）。stuckDetectionEnabled と常に同じ値。既定オフ */
   stuckInterventionEnabled: boolean;
   /** Phase 4: 本文を含まないローカル履歴と頻度調整。既定オフ */
   learningHistoryEnabled: boolean;
@@ -105,7 +105,7 @@ export const DEFAULT_LEARNING_PROFILE: LearningProfile = {
   knownLanguages: [],
   comparisonMode: "onRequest",
   dismissedConcepts: [],
-  stuckDetectionEnabled: true,
+  stuckDetectionEnabled: false,
   stuckInterventionEnabled: false,
   learningHistoryEnabled: false
 };
@@ -138,6 +138,14 @@ function isComparisonMode(value: unknown): value is ComparisonMode {
  * 保存値・Webview からの入力を正規化する。未知の言語・重複は捨て、件数を上限で切る。
  * 型が壊れていても例外にせず、既定値へ寄せる。
  */
+/**
+ * つまずきの検知と支援は1つの切り替えにまとめた。支援まで有効にしていた保存値だけをオンとして引き継ぎ、
+ * 以前の既定だった「記録のみ（検知オン・支援オフ）」や壊れた値はオフにする。
+ */
+function stuckSupportEnabled(source: Record<string, unknown>): boolean {
+  return source.stuckInterventionEnabled === true && source.stuckDetectionEnabled !== false;
+}
+
 export function normalizeLearningProfile(value: unknown): LearningProfile {
   const source = (value && typeof value === "object" ? value : {}) as Record<string, unknown>;
   const rawLanguages = Array.isArray(source.knownLanguages) ? source.knownLanguages : [];
@@ -154,8 +162,8 @@ export function normalizeLearningProfile(value: unknown): LearningProfile {
     knownLanguages,
     comparisonMode: isComparisonMode(source.comparisonMode) ? source.comparisonMode : DEFAULT_LEARNING_PROFILE.comparisonMode,
     dismissedConcepts: normalizeDismissedConcepts(source.dismissedConcepts),
-    stuckDetectionEnabled: typeof source.stuckDetectionEnabled === "boolean" ? source.stuckDetectionEnabled : DEFAULT_LEARNING_PROFILE.stuckDetectionEnabled,
-    stuckInterventionEnabled: typeof source.stuckInterventionEnabled === "boolean" ? source.stuckInterventionEnabled : false,
+    stuckDetectionEnabled: stuckSupportEnabled(source),
+    stuckInterventionEnabled: stuckSupportEnabled(source),
     learningHistoryEnabled: source.learningHistoryEnabled === true
   };
 }

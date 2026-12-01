@@ -41,7 +41,7 @@ test("正規化で VS Code の言語IDをファミリーへ寄せ、未知・重
     knownLanguages: [{ languageId: "php", level: "advanced" }, { languageId: "typescript" }],
     comparisonMode: "onRequest",
     dismissedConcepts: [],
-    stuckDetectionEnabled: true,
+    stuckDetectionEnabled: false,
     stuckInterventionEnabled: false, learningHistoryEnabled: false
   });
   const many = normalizeLearningProfile({ knownLanguages: LANGUAGE_FAMILY_IDS.map(languageId => ({ languageId })) });
@@ -50,7 +50,7 @@ test("正規化で VS Code の言語IDをファミリーへ寄せ、未知・重
 
 test("以前の保存値に残っている targetLanguage は読み捨てる", () => {
   assert.deepEqual(normalizeLearningProfile({ knownLanguages: [], targetLanguage: "go", comparisonMode: "off" }),
-    { schemaVersion: 1, knownLanguages: [], comparisonMode: "off", dismissedConcepts: [], stuckDetectionEnabled: true, stuckInterventionEnabled: false, learningHistoryEnabled: false });
+    { schemaVersion: 1, knownLanguages: [], comparisonMode: "off", dismissedConcepts: [], stuckDetectionEnabled: false, stuckInterventionEnabled: false, learningHistoryEnabled: false });
 });
 
 test("LearningProfileService は globalState の独立キーへ正規化して保存する", async () => {
@@ -63,7 +63,7 @@ test("LearningProfileService は globalState の独立キーへ正規化して�
   assert.deepEqual(service.getProfile(), DEFAULT_LEARNING_PROFILE);
   await service.saveProfile({ knownLanguages: [{ languageId: "php" }, { languageId: "php" }], comparisonMode: "off" });
   assert.deepEqual(data.get(LEARNING_PROFILE_STORAGE_KEY), {
-    schemaVersion: 1, knownLanguages: [{ languageId: "php" }], comparisonMode: "off", dismissedConcepts: [], stuckDetectionEnabled: true,
+    schemaVersion: 1, knownLanguages: [{ languageId: "php" }], comparisonMode: "off", dismissedConcepts: [], stuckDetectionEnabled: false,
     stuckInterventionEnabled: false, learningHistoryEnabled: false
   });
   assert.equal(service.getProfile().comparisonMode, "off");
@@ -195,28 +195,37 @@ test("提案チップのメッセージを検証する", () => {
   assert.equal(parseWebviewMessage({ type: "acceptLearningSuggestion", id: "" }), undefined);
 });
 
-test("つまずきの記録は既定でオン。設定の保存で切り替えられ、壊れた値は既定へ寄せる", async () => {
-  assert.equal(DEFAULT_LEARNING_PROFILE.stuckDetectionEnabled, true);
-  assert.equal(normalizeLearningProfile({ stuckDetectionEnabled: "yes" }).stuckDetectionEnabled, true);
+test("つまずきの検知と支援は1つの切り替え。既定はオフで、検知と支援は常に同じ値にする", async () => {
+  assert.equal(DEFAULT_LEARNING_PROFILE.stuckDetectionEnabled, false);
+  assert.equal(DEFAULT_LEARNING_PROFILE.stuckInterventionEnabled, false);
+  assert.deepEqual([normalizeLearningProfile({}).stuckDetectionEnabled, normalizeLearningProfile({}).stuckInterventionEnabled], [false, false]);
+  assert.equal(normalizeLearningProfile({ stuckInterventionEnabled: "yes" }).stuckInterventionEnabled, false);
   const data = new Map<string, unknown>();
   const service = new LearningProfileService({ get: <T>(key: string) => data.get(key) as T | undefined, update: async (key: string, value: unknown) => { data.set(key, value); } } as never);
-  await service.saveProfile({ knownLanguages: [], comparisonMode: "onRequest", stuckDetectionEnabled: false });
-  assert.equal(service.getProfile().stuckDetectionEnabled, false);
-  // 設定画面以外からの保存（「今後出さない」）でも、オフのまま引き継ぐ
+  // 設定画面は両方を同じ値で送る
+  await service.saveProfile({ knownLanguages: [], comparisonMode: "onRequest", stuckDetectionEnabled: true, stuckInterventionEnabled: true });
+  assert.deepEqual([service.getProfile().stuckDetectionEnabled, service.getProfile().stuckInterventionEnabled], [true, true]);
+  // 設定画面以外からの保存（「今後出さない」）でも、オンのまま引き継ぐ
   await service.dismissConcept("typescript:nullability");
-  assert.equal(service.getProfile().stuckDetectionEnabled, false);
+  assert.deepEqual([service.getProfile().stuckDetectionEnabled, service.getProfile().stuckInterventionEnabled], [true, true]);
+  // 片方だけの保存でも両方をそろえる。検知だけの true では有効にしない
+  await service.saveProfile({ stuckDetectionEnabled: false });
+  assert.deepEqual([service.getProfile().stuckDetectionEnabled, service.getProfile().stuckInterventionEnabled], [false, false]);
+  await service.saveProfile({ stuckDetectionEnabled: true });
+  assert.deepEqual([service.getProfile().stuckDetectionEnabled, service.getProfile().stuckInterventionEnabled], [false, false]);
+  await service.saveProfile({ stuckInterventionEnabled: true });
+  assert.deepEqual([service.getProfile().stuckDetectionEnabled, service.getProfile().stuckInterventionEnabled], [true, true]);
   assert.equal(parseWebviewMessage({ type: "saveLearningProfile", profile: { knownLanguages: [], comparisonMode: "off", stuckDetectionEnabled: "no" } }), undefined);
+  assert.equal(parseWebviewMessage({ type: "saveLearningProfile", profile: { knownLanguages: [], comparisonMode: "off", stuckInterventionEnabled: "yes" } }), undefined);
 });
 
-test("Phase 3a の保存値は記録のみで移行し、支援の有効化は別の保存操作でも維持する", async () => {
-  assert.equal(normalizeLearningProfile({ stuckDetectionEnabled: true }).stuckInterventionEnabled, false);
-  const data = new Map<string, unknown>();
-  const service = new LearningProfileService({ get: <T>(key: string) => data.get(key) as T | undefined,
-    update: async (key: string, value: unknown) => { data.set(key, value); } } as never);
-  await service.saveProfile({ stuckInterventionEnabled: true });
-  await service.dismissConcept("typescript:nullability");
-  assert.equal(service.getProfile().stuckInterventionEnabled, true);
-  assert.equal(parseWebviewMessage({ type: "saveLearningProfile", profile: { knownLanguages: [], comparisonMode: "off", stuckInterventionEnabled: "yes" } }), undefined);
+test("以前の保存値は、支援まで有効にしていた場合だけオンとして引き継ぎ、記録のみはオフにする", () => {
+  const migrate = (value: object) => { const profile = normalizeLearningProfile(value); return [profile.stuckDetectionEnabled, profile.stuckInterventionEnabled]; };
+  assert.deepEqual(migrate({ stuckDetectionEnabled: true, stuckInterventionEnabled: false }), [false, false], "以前の既定（記録のみ）");
+  assert.deepEqual(migrate({ stuckDetectionEnabled: true }), [false, false], "Phase 3a の保存値");
+  assert.deepEqual(migrate({ stuckDetectionEnabled: true, stuckInterventionEnabled: true }), [true, true]);
+  assert.deepEqual(migrate({ stuckDetectionEnabled: false, stuckInterventionEnabled: true }), [false, false], "検知オフで支援は動かなかった");
+  assert.deepEqual(migrate({ stuckDetectionEnabled: false }), [false, false]);
 });
 
 test("Phase 4の設定・削除メッセージを検証し、部分保存でもopt-inを維持する", async () => {

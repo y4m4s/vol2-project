@@ -23,9 +23,14 @@ export class LearningProfileService {
   public async saveProfile(profile: unknown): Promise<LearningProfile> {
     const partial = profile && typeof profile === "object" ? profile as Partial<LearningProfile> : {};
     const current = this.getProfile();
+    // つまずきの検知と支援は1つの切り替え。片方だけ指定された保存でも両方を同じ値にする
+    // （検知だけを有効にする「記録のみ」の状態はなくしたため、検知だけの true は変更として扱わない）。
+    const stuck = partial.stuckInterventionEnabled ?? (partial.stuckDetectionEnabled === false ? false : undefined);
     const normalized = normalizeLearningProfile({
       ...current,
       ...partial,
+      ...(stuck === undefined ? { stuckDetectionEnabled: current.stuckDetectionEnabled, stuckInterventionEnabled: current.stuckInterventionEnabled }
+        : { stuckDetectionEnabled: stuck, stuckInterventionEnabled: stuck }),
       dismissedConcepts: partial.dismissedConcepts ?? current.dismissedConcepts
     });
     await this.storage.update(LEARNING_PROFILE_STORAGE_KEY, normalized);
