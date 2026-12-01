@@ -57,6 +57,10 @@ export function S05KnowledgeDetail() {
         </div>
       )}
 
+      {detail.localOnly && <div className="knowledge-detail-section">
+        <div className="knowledge-panel-title">利用範囲: ローカル限定</div>
+        <div>有効化後も、ローカルLLM（LM Studio・Ollama）の接続中にだけ回答に再利用します。</div>
+      </div>}
       <div className="knowledge-detail-section">
         <div className="knowledge-panel-title">内容プレビュー</div>
         <div className="knowledge-summary-text">{detail.summary}</div>

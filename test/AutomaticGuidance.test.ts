@@ -1533,3 +1533,67 @@ test("Phase 4: 一度つまずき判定に至った発生は、再発・減衰�
   assert.equal(calls.filter(call => call.startsWith("reopen:")).length, 1);
   assert.equal(calls[1], `reopen:${calls[0].slice("resolve:".length)}`);
 });
+
+test("Phase 4: 比較言語の名前が別の語の一部として出ただけ（Java と JavaScript）では、比較を提示したとして記録しない", async t => {
+  const h = await lifecycleHarness(async () => ({ ok: true, text: "JavaScriptでは null と undefined の両方を確認してください。", focus: "review" }));
+  const l = attachLearningSupport(h, "manual"); t.after(l.dispose);
+  const recorded: string[] = [];
+  const shownAt = new Map<string, number>();
+  Object.assign(h.driver, {
+    learningProfileService: { getProfile: () => normalizeLearningProfile({ knownLanguages: [{ languageId: "java" }], comparisonMode: "suggest", learningHistoryEnabled: true }) },
+    diagnostic: () => {},
+    comparisonShownAt: shownAt,
+    didChangeStateEmitter: { fire() {} },
+    feedbackStore: { getTendencySummary: () => ({ goodPatterns: [], badAvoidPatterns: [] }), learningHistory: {
+      recordReaction: async () => { recorded.push("click"); },
+      recordAnswer: async () => { recorded.push("answer"); }
+    } },
+    learningSuggestion: { id: "comparison-chip", documentUri: l.topic.documentKey, documentVersion: 1,
+      languageId: "java", conceptId: "nullability", targetLanguageId: "typescript", sourceEntryId: "source" }
+  });
+  await h.driver.acceptLearningSuggestion("comparison-chip");
+  assert.equal(h.state.conversationHistory.filter(entry => entry.role === "assistant").length, 1);
+  assert.deepEqual(recorded, ["click"]);
+  assert.equal(shownAt.has("typescript:nullability:java"), false);
+});
+
+test("共有データの読み直しに失敗しても、手元の保存データで送信を続ける", async t => {
+  const sent: GuidanceRequestInput[] = [];
+  const h = await lifecycleHarness(async input => { sent.push(input); return { ok: true, text: "助言", focus: "review" }; });
+  t.after(h.dispose);
+  const logged: Record<string, unknown>[] = [];
+  const busy = async () => { throw new Error("共有データの保存が使用中です。"); };
+  Object.assign(h.driver, { diagnostic: (entry: Record<string, unknown>) => { logged.push(entry); },
+    feedbackStore: { getTendencySummary: () => undefined, refresh: busy }, knowledgeStore: { findReusable: () => [], refresh: busy } });
+  await h.driver.handleAutomaticGuidance();
+  assert.equal(sent.length, 1);
+  assert.ok(logged.some(entry => entry.event === "shared_storage_refresh_failed"));
+});
+
+test("ローカル限定のナレッジは、LAN上のローカルLLMでも再利用し、クラウドでは再利用しない", async t => {
+  const sent: GuidanceRequestInput[] = [];
+  const h = await lifecycleHarness(async input => { sent.push(input); return { ok: true, text: "助言", focus: "review" }; });
+  t.after(h.dispose);
+  let model: { providerId: string; modelId: string; endpoint?: string } = { providerId: "lmStudio", modelId: "qwen", endpoint: "http://192.168.1.20:1234" };
+  const knowledge = { id: "knowledge", localOnly: true, title: "TypeScript", summary: "lesson", body: "lesson", status: "active", createdAt: "", updatedAt: "" };
+  const driver = h.driver as unknown as { findReusableKnowledge(context: unknown): unknown[] };
+  Object.assign(h.driver, { knowledgeStore: { findReusable: (_context: unknown, _limit: number, filter: (item: typeof knowledge) => boolean) => [knowledge].filter(filter) },
+    connectionService: { getConnectedModel: () => model } });
+  assert.equal(driver.findReusableKnowledge({}).length, 1);
+  model = { providerId: "copilot", modelId: "gpt" };
+  assert.equal(driver.findReusableKnowledge({}).length, 0);
+});
+
+test("読み直し失敗時は現在のコードで回答し、更新を確認できないナレッジ・評価傾向を送らない", async t => {
+  const sent: GuidanceRequestInput[] = [];
+  const h = await lifecycleHarness(async input => { sent.push(input); return { ok: true, text: "助言", focus: "review" }; });
+  t.after(h.dispose);
+  Object.assign(h.driver, {
+    knowledgeStore: { refresh: async () => { throw new Error("busy"); }, findReusable: () => [{ title: "STALE_PRIVATE_KNOWLEDGE", summary: "private" }] },
+    feedbackStore: { refresh: async () => { throw new Error("busy"); }, getTendencySummary: () => { throw new Error("must not use old feedback"); } }
+  });
+  await h.driver.handleAutomaticGuidance();
+  assert.equal(sent.length, 1); assert.deepEqual(sent[0].knowledgeItems, []);
+  const driver = h.driver as unknown as { currentFeedbackTendency(scope: { kind: "manual" }): unknown };
+  assert.equal(driver.currentFeedbackTendency({ kind: "manual" }), undefined);
+});

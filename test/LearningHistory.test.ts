@@ -26,15 +26,27 @@ test("履歴は既存プロファイルでも既定オフ。明示的なtrueだ�
   assert.equal(normalizeLearningProfile({ learningHistoryEnabled: "true" }).learningHistoryEnabled, false);
   assert.equal(normalizeLearningProfile({ learningHistoryEnabled: true }).learningHistoryEnabled, true);
 });
-test("3件から概念と言語ごとに間隔を調整し、15分〜2時間に制限する", async t => {
+test("クリック・回答全体へのGood/Badは間隔に使わず、比較の評価3件から調整する", async t => {
   const h = await harness(); t.after(() => h.store.dispose());
-  await h.history.recordReaction("1", key, "click"); await h.history.recordReaction("2", key, "good");
+  for (let i = 0; i < 3; i++) {
+    await h.history.recordReaction(`chip:${i}`, key, "click");
+    await h.history.recordAnswer(String(i), key);
+    await h.history.rateAnswer(String(i), "bad");
+  }
   assert.equal(h.history.comparisonIntervals().size, 0);
-  await h.history.recordReaction("3", key, "click");
-  assert.equal(h.history.comparisonIntervals().get("typescript:nullability:php"), 15 * 60_000);
-  assert.equal(h.history.comparisonIntervals().has("typescript:async:php"), false);
-  for (let i = 0; i < 30; i++) await h.history.recordReaction(String(i), key, "dismiss");
+  for (let i = 0; i < 3; i++) await h.history.rateAnswer(String(i), "bad", true);
   assert.equal(h.history.comparisonIntervals().get("typescript:nullability:php"), 120 * 60_000);
+  assert.equal(h.history.comparisonIntervals().has("typescript:async:php"), false);
+  for (let i = 0; i < 3; i++) await h.history.rateAnswer(String(i), "good", true);
+  assert.equal(h.history.comparisonIntervals().get("typescript:nullability:php"), 15 * 60_000);
+});
+test("古い好評価が蓄積しても直近の比較への不満に追随し、30日で期限切れにする", async t => {
+  const h = await harness(); t.after(() => h.store.dispose());
+  for (let i = 0; i < 30; i++) { await h.history.recordAnswer(String(i), key); await h.history.rateAnswer(String(i), "good", true); }
+  for (let i = 30; i < 40; i++) { await h.history.recordAnswer(String(i), key); await h.history.rateAnswer(String(i), "bad", true); }
+  assert.equal(h.history.comparisonIntervals().get("typescript:nullability:php"), 120 * 60_000);
+  h.database().run("UPDATE learning_reactions SET observed_at = 0");
+  assert.equal(h.history.comparisonIntervals().size, 0);
 });
 test("比較を含む回答の評価は付け直しても二重集計せず、普通の回答は集計しない", async t => {
   const h = await harness(); t.after(() => h.store.dispose());
@@ -88,7 +100,7 @@ test("履歴テーブルを再作成しても既存データを保ち、反応�
   assert.equal(h.database().exec("SELECT COUNT(*) FROM learning_reactions WHERE id IN ('0','1')")[0].values[0][0], 0);
 });
 
-test("苦手分野: 2回以上解決した診断コードを回数・平均所要時間の順に最大5件。コードなし・取り消した解決は数えない", async t => {
+test("繰り返し発生した診断: 2回以上解決した診断コードを回数・平均所要時間の順に最大5件。コードなし・取り消した解決は数えない", async t => {
   const h = await harness(); t.after(() => h.store.dispose());
   const resolve = (id: string, code: string | undefined, sec: number) => h.history.resolve(id, "diagnostic", code, sec * 1000);
   await resolve("a1", "2322", 60); await resolve("a2", "2322", 180); await resolve("a3", "2322", 120);

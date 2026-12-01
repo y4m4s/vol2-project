@@ -4,6 +4,7 @@ import {
   assessComparison,
   detectExplicitComparison,
   matchLanguageToken,
+  mentionsLanguage,
   recentlyShownKey,
   resolveComparisonRequest,
   resolveSuggestionBackground,
@@ -333,4 +334,16 @@ test("チップのクリック: 版数が変わり、概念が当てはまらな
     { ok: false, reason: "no_longer_applies" });
   assert.deepEqual(checkSuggestionClick({ fileExcluded: false, documentVersion: 4, suggestedVersion: 3, activeLanguageId: "typescript", evidence: UNDEFINED_NAME, conceptId: "nullability" }),
     { ok: true });
+});
+
+test("回答が比較言語に言及したかは、別の語の一部を数えない（JavaScript の Java、CSS の C、Google の Go）", () => {
+  assert.equal(mentionsLanguage("JavaScriptでは undefined も扱います。", "java"), false);
+  assert.equal(mentionsLanguage("Javaでは null を Optional で包みます。", "java"), true);
+  assert.equal(mentionsLanguage("CSSとCPUの話。C#やC++、Ctrl+Cとも違います。", "c"), false);
+  assert.equal(mentionsLanguage("Cではポインタが NULL になり得ます。", "c"), true);
+  assert.equal(mentionsLanguage("C言語の場合は", "c"), true);
+  assert.equal(mentionsLanguage("Googleの規約でもGoodとされます。", "go"), false);
+  assert.equal(mentionsLanguage("Goでは error を戻り値で返します。", "go"), true);
+  assert.equal(mentionsLanguage("phpでは ?? 演算子があります。", "php"), true);
+  assert.equal(mentionsLanguage("app.py を開いてください。", "python"), false);
 });

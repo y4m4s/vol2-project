@@ -333,10 +333,29 @@ export class ConversationStore implements vscode.Disposable {
     });
   }
 
+  /** 削除済みの会話に対応する評価の削除を、再起動後も安全に再試行するためのIDだけのキュー。 */
+  public listPendingFeedbackDeletionIds(): string[] {
+    return this.selectIds("SELECT entry_id AS id FROM pending_feedback_deletions", []);
+  }
+
+  public async acknowledgeFeedbackDeletions(ids: readonly string[]): Promise<void> {
+    if (!ids.length) return;
+    await this.mutateDeletion(async () => {
+      this.inTransaction(() => {
+        for (let index = 0; index < ids.length; index += 200) {
+          const chunk = ids.slice(index, index + 200);
+          this.getDb().run(`DELETE FROM pending_feedback_deletions WHERE entry_id IN (${chunk.map(() => "?").join(",")})`, chunk);
+        }
+      });
+      await this.persist();
+    });
+  }
+
   public async deleteStream(id: string): Promise<boolean> {
-    return this.mutationQueue.run(async () => {
+    return this.mutateDeletion(async () => {
       const existed = Boolean(this.get(id));
       this.inTransaction(() => {
+        this.getDb().run("INSERT OR IGNORE INTO pending_feedback_deletions SELECT id FROM conversation_entries WHERE stream_id = ?", [id]);
         this.getDb().run("DELETE FROM conversation_entries WHERE stream_id = ?", [id]);
         this.getDb().run("DELETE FROM conversation_streams WHERE id = ?", [id]);
         this.getDb().run("DELETE FROM conversation_metadata WHERE key = ? AND value = ?", [ACTIVE_STREAM_KEY, id]);
@@ -347,8 +366,9 @@ export class ConversationStore implements vscode.Disposable {
   }
 
   public async deleteAllStreams(): Promise<void> {
-    await this.mutationQueue.run(async () => {
+    await this.mutateDeletion(async () => {
       this.inTransaction(() => {
+        this.getDb().run("INSERT OR IGNORE INTO pending_feedback_deletions SELECT id FROM conversation_entries");
         this.getDb().run("DELETE FROM conversation_entries");
         this.getDb().run("DELETE FROM conversation_streams");
         this.getDb().run("DELETE FROM conversation_metadata");
@@ -358,7 +378,7 @@ export class ConversationStore implements vscode.Disposable {
   }
 
   public async pruneToLimit(maxStreams: number): Promise<ConversationPruneResult> {
-    return this.mutationQueue.run(async () => {
+    return this.mutateDeletion(async () => {
       const limit = Math.max(0, Math.floor(maxStreams));
       const stmt = this.getDb().prepare(
         "SELECT id FROM conversation_streams ORDER BY updated_at DESC LIMIT -1 OFFSET ?"
@@ -381,6 +401,7 @@ export class ConversationStore implements vscode.Disposable {
             `SELECT id FROM conversation_entries WHERE stream_id IN (${placeholders})`,
             chunk
           ));
+          this.getDb().run(`INSERT OR IGNORE INTO pending_feedback_deletions SELECT id FROM conversation_entries WHERE stream_id IN (${placeholders})`, chunk);
           this.getDb().run(
             `DELETE FROM conversation_entries WHERE stream_id IN (${placeholders})`,
             chunk
@@ -399,6 +420,20 @@ export class ConversationStore implements vscode.Disposable {
       });
       await this.persist();
       return { streamIds: removedStreamIds, entryIds: removedEntryIds };
+    });
+  }
+
+  /** 会話の削除と再試行IDの永続化は一緒に成功させ、保存失敗時はメモリも巻き戻す。 */
+  private mutateDeletion<T>(task: () => Promise<T>): Promise<T> {
+    return this.mutationQueue.run(async () => {
+      const db = this.getDb(), previous = db.export();
+      try { return await task(); }
+      catch (error) {
+        const Database = db.constructor as new (data: Uint8Array) => SqlJsDatabase;
+        this.db = new Database(previous);
+        db.close();
+        throw error;
+      }
     });
   }
 
@@ -477,6 +512,8 @@ export class ConversationStore implements vscode.Disposable {
 
       CREATE INDEX IF NOT EXISTS idx_conversation_entries_stream_order
         ON conversation_entries(stream_id, entry_order);
+
+      CREATE TABLE IF NOT EXISTS pending_feedback_deletions (entry_id TEXT PRIMARY KEY);
 
       CREATE TABLE IF NOT EXISTS conversation_metadata (
         key TEXT PRIMARY KEY,

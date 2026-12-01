@@ -1,3 +1,4 @@
+import { assertConversationDestination, conversationDestination } from "./ConversationTransmissionPolicy";
 import * as vscode from "vscode";
 import { createHash } from "node:crypto";
 import { guidanceContentDepth } from "./GuidanceDepthPolicy";
@@ -250,6 +251,8 @@ export class AdviceService {
   }
 
   public async createKnowledgeDraft(input: KnowledgeDraftInput): Promise<KnowledgeDraftResult> {
+    try { assertConversationDestination(input.conversation, conversationDestination(this.connectionService.getConnectedModel())); }
+    catch (error) { return { ok: false, connectionState: this.connectionService.getState(), message: (error as Error).message }; }
     const result = await this.requestText(this.buildKnowledgePrompt(input));
     if (!result.ok) {
       return result;

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  applicableFeedbackReasons,
   collectFeedbackTendency,
   isFeedbackReasonForRating
 } from "../src/shared/feedback";
@@ -36,4 +37,10 @@ test("その他と不正な理由はプロンプト傾向へ変換しない", ()
     ]),
     { goodPatterns: [], badAvoidPatterns: [] }
   );
+});
+
+test("比較の記録のある回答だけに比較専用の評価理由を表示する", () => {
+  const options = [{ value: "concrete" as const }, { value: "comparison_helpful" as const }, { value: "comparison_unhelpful" as const }];
+  assert.deepEqual(applicableFeedbackReasons(options, false), [{ value: "concrete" }]);
+  assert.deepEqual(applicableFeedbackReasons(options, true), options);
 });

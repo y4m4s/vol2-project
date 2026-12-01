@@ -1,3 +1,4 @@
+import { applicableFeedbackReasons } from "../../shared/feedback";
 import { useEffect, useRef, useState } from "react";
 import { useApp } from "../webview/state/AppContext";
 import type { FeedbackReason } from "../../shared/types";
@@ -13,6 +14,7 @@ const GOOD_REASON_OPTIONS: FeedbackReasonOption[] = [
   { value: "concrete", label: "場所や確認点が具体的", icon: "location_on" },
   { value: "well_structured", label: "構成が分かりやすい", icon: "view_agenda" },
   { value: "right_depth", label: "詳しさがちょうどよい", icon: "tune" },
+  { value: "comparison_helpful", label: "既知言語との比較が役立った", icon: "code" },
   { value: "guided_thinking", label: "考える手掛かりになった", icon: "lightbulb" },
   { value: "other", label: "その他", icon: "more_horiz" }
 ];
@@ -21,6 +23,7 @@ const BAD_REASON_OPTIONS: FeedbackReasonOption[] = [
   { value: "too_long", label: "長すぎる", icon: "format_align_justify" },
   { value: "off_topic", label: "的外れ", icon: "wrong_location" },
   { value: "gives_answer", label: "答えを代行しすぎ", icon: "assignment" },
+  { value: "comparison_unhelpful", label: "既知言語との比較が役立たなかった", icon: "code" },
   { value: "too_vague", label: "観点が曖昧", icon: "blur_on" },
   { value: "other", label: "その他", icon: "more_horiz" }
 ];
@@ -57,11 +60,13 @@ export function S09FeedbackForm() {
   const preview = target?.text.replace(/\s+/g, " ").trim() ?? "";
   const rating = viewModel.pendingFeedbackRating;
   const isGood = rating === "good";
-  const reasonOptions = rating === "good"
+  const allReasonOptions = rating === "good"
     ? GOOD_REASON_OPTIONS
     : rating === "bad"
       ? BAD_REASON_OPTIONS
       : [];
+
+  const reasonOptions = applicableFeedbackReasons(allReasonOptions, viewModel.pendingFeedbackHasComparison === true);
 
   function toggleReason(reason: FeedbackReason): void {
     setSelectedReasons((current) =>

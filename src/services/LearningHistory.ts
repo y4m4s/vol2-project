@@ -1,7 +1,7 @@
 /** 本文・パスを持たない、ローカルの学習支援履歴。 */
 export interface LearningComparison { target: string; concept: string; language: string }
 export interface LearningHistorySummary { reactions: number; resolved: number; totalDurationSec: number }
-/** 苦手分野: 解決したつまずきを診断コードごとに集計したもの */
+/** 繰り返し発生した診断: 解決したつまずきを診断コードごとに集計したもの */
 export interface LearningWeakArea { code: string; count: number; averageDurationSec: number }
 interface Statement {
   bind(values: (string | number | null)[]): boolean;
@@ -17,15 +17,18 @@ export class LearningHistory {
   public constructor(private readonly db: () => Database, private readonly mutate: (task: () => void) => Promise<void>) {}
   public initializeSchema(): void {
     this.db().run(`CREATE TABLE IF NOT EXISTS learning_reactions (
-      id TEXT PRIMARY KEY, target TEXT NOT NULL, concept TEXT NOT NULL, language TEXT NOT NULL, reaction TEXT NOT NULL);
+      id TEXT PRIMARY KEY, target TEXT NOT NULL, concept TEXT NOT NULL, language TEXT NOT NULL, reaction TEXT NOT NULL, observed_at INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS learning_answers (
       id TEXT PRIMARY KEY, target TEXT NOT NULL, concept TEXT NOT NULL, language TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS learning_resolutions (
       id TEXT PRIMARY KEY, kind TEXT NOT NULL, code TEXT, duration_sec INTEGER NOT NULL);`);
+    if (!this.rows("PRAGMA table_info(learning_reactions)").some(row => row.name === "observed_at")) {
+      this.db().run("ALTER TABLE learning_reactions ADD COLUMN observed_at INTEGER NOT NULL DEFAULT 0");
+    }
   }
   public recordReaction(id: string, key: LearningComparison, reaction: "click" | "dismiss" | "good" | "bad"): Promise<void> {
     return this.mutate(() => {
-      this.db().run("INSERT OR REPLACE INTO learning_reactions VALUES (?, ?, ?, ?, ?)", [id, key.target, key.concept, key.language, reaction]);
+      this.db().run("INSERT OR REPLACE INTO learning_reactions VALUES (?, ?, ?, ?, ?, ?)", [id, key.target, key.concept, key.language, reaction, Date.now()]);
       this.trim("learning_reactions");
     });
   }
@@ -35,13 +38,16 @@ export class LearningHistory {
       this.trim("learning_answers");
     });
   }
-  public async rateAnswer(id: string, rating: "good" | "bad"): Promise<void> {
+  public hasComparisonAnswer(id: string): boolean {
+    return this.rows("SELECT id FROM learning_answers WHERE id = ?", [id]).length > 0;
+  }
+  public async rateAnswer(id: string, rating: "good" | "bad", comparisonRelevant = false): Promise<void> {
     // メタデータの保存と評価を同じキューで順序付ける。
     await this.mutate(() => {
       const key = this.rows("SELECT target, concept, language FROM learning_answers WHERE id = ?", [id])[0];
       if (!key) return;
-      this.db().run("INSERT OR REPLACE INTO learning_reactions VALUES (?, ?, ?, ?, ?)",
-        [`rating:${id}`, String(key.target), String(key.concept), String(key.language), rating]);
+      this.db().run("INSERT OR REPLACE INTO learning_reactions VALUES (?, ?, ?, ?, ?, ?)",
+        [`rating:${id}`, String(key.target), String(key.concept), String(key.language), comparisonRelevant ? `comparison_${rating}` : rating, Date.now()]);
       this.trim("learning_reactions");
     });
   }
@@ -71,13 +77,19 @@ export class LearningHistory {
   }
   public comparisonIntervals(): Map<string, number> {
     const result = new Map<string, number>();
-    for (const row of this.rows(`SELECT target, concept, language, COUNT(*) AS samples,
-      SUM(CASE WHEN reaction IN ('good', 'click') THEN 1 ELSE -1 END) AS score
-      FROM learning_reactions GROUP BY target, concept, language`)) {
-      // 単発の反応には追随せず、3件から。15分〜2時間の範囲に限定する。
-      if (Number(row.samples) < 3) continue;
-      const minutes = Math.max(15, Math.min(120, 30 - Number(row.score) * 5));
-      result.set(`${row.target}:${row.concept}:${row.language}`, minutes * 60_000);
+    const recent = this.rows(`SELECT target, concept, language, reaction FROM learning_reactions
+      WHERE observed_at >= ? AND reaction IN ('dismiss', 'comparison_good', 'comparison_bad') ORDER BY rowid DESC`,
+      [Date.now() - 30 * 24 * 60 * 60_000]);
+    const groups = new Map<string, number[]>();
+    for (const row of recent) {
+      const key = `${row.target}:${row.concept}:${row.language}`, scores = groups.get(key) ?? [];
+      if (scores.length < 10) scores.push(row.reaction === "comparison_good" ? 1 : row.reaction === "comparison_bad" ? -6 : -2);
+      groups.set(key, scores);
+    }
+    for (const [key, scores] of groups) {
+      if (scores.length < 3) continue;
+      const minutes = Math.max(15, Math.min(120, 30 - scores.reduce((a, b) => a + b, 0) / scores.length * 15));
+      result.set(key, minutes * 60_000);
     }
     return result;
   }

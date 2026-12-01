@@ -555,11 +555,12 @@ export function S06Settings() {
       </div>
 
       {viewModel?.learningHistory && <div className="setting-item">
-        <div className="setting-desc">学習支援の履歴: 比較への反応 {viewModel.learningHistory.reactions}件・解決したつまずき {viewModel.learningHistory.resolved}件（合計 {Math.round(viewModel.learningHistory.totalDurationSec / 60)}分）</div>
+        <div className="setting-desc">学習支援の履歴: 比較への反応 {viewModel.learningHistory.reactions}件・解決したつまずき {viewModel.learningHistory.resolved}件（発生から解消までの経過時間: 合計 {Math.round(viewModel.learningHistory.totalDurationSec / 60)}分）</div>
         {viewModel.learningHistory.weakAreas.length > 0 && <div className="setting-desc">
-          苦手分野（2回以上解決したエラーの診断コード）: {viewModel.learningHistory.weakAreas
+          繰り返し発生した診断（2回以上解消）: {viewModel.learningHistory.weakAreas
             .map(area => `${area.code} ${area.count}回・平均${formatLearningDuration(area.averageDurationSec)}`).join(" / ")}
         </div>}
+        <div className="setting-desc">経過時間には放置・中断を含みます。診断コードは発生元が異なっても合算され、習熟度や支援の効果を示すものではありません。</div>
         <ConfirmDeleteButton className="learning-dismissed-reset" ariaLabel="学習支援の履歴を削除" disabled={viewModel.requestState !== "idle"} onConfirm={() => send({ type: "clearLearningHistory" })} label="学習支援の履歴を削除" />
       </div>}
       <LearningProfileSettings

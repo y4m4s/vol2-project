@@ -1,0 +1,102 @@
+import { open, readFile, stat, unlink } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { createServer } from "node:net";
+import { resolve } from "node:path";
+import type * as vscode from "vscode";
+
+/** 所有者は保持中にこの間隔でロックの更新時刻を進める。 */
+const LOCK_HEARTBEAT_MS = 2_000;
+/**
+ * 更新時刻がこれより古いロックは、所有者が終了・停止したものとして回収する（PIDの再利用に左右されない）。
+ * 待機の上限（10秒）より短くし、残ったロックは1回の待機の中で回収できるようにする。
+ */
+export const LOCK_STALE_MS = 8_000;
+/** 回収処理は数ミリ秒で終わる。これより古い回収用ファイルは、回収中の異常終了の残骸として消す。 */
+export const RECOVERY_STALE_MS = 5_000;
+
+/**
+ * sql.js の読込→変更→全体保存を、拡張ホストをまたいで直列化する。
+ * Windowsは名前付きパイプ、Linuxは抽象UNIXソケットで排他する。
+ * どちらもプロセス終了でOSが解放し、処理中は時間だけで奪わない。他OSはファイル方式を使う。
+ */
+export async function withDatabaseFileLock<T>(uri: vscode.Uri | undefined, task: () => Promise<T>): Promise<T> {
+  if (!uri) return task();
+  if (uri.scheme !== "file") throw new Error("共有データベースにはfileスキームの保存領域が必要です。");
+  if (process.platform !== "win32" && process.platform !== "linux") return withLeasedDatabaseFileLock(uri, task);
+  // OSがプロセス終了時に解放するIPCエンドポイントを排他に使う。
+  // GC・デバッガ停止・スリープで更新が止まっても、実行中の所有者から奪わない。
+  const file = resolve(uri.fsPath);
+  const key = createHash("sha256").update(process.platform === "win32" ? file.toLowerCase() : file).digest("hex");
+  const endpoint = process.platform === "win32" ? `\\\\.\\pipe\\navicom-db-${key}` : `\0navicom-db-${key}`;
+  const deadline = Date.now() + 10_000;
+  while (true) {
+    const server = createServer(socket => socket.destroy());
+    const acquired = await new Promise<boolean>((accept, reject) => {
+      server.once("error", (error: NodeJS.ErrnoException) => error.code === "EADDRINUSE" ? accept(false) : reject(error));
+      server.listen({ path: endpoint, exclusive: true }, () => accept(true));
+    });
+    if (acquired) {
+      try { return await task(); }
+      finally { await new Promise<void>((accept, reject) => server.close(error => error ? reject(error) : accept())); }
+    }
+    if (Date.now() >= deadline) throw new Error("共有データの保存が使用中です。しばらく待って再実行してください。");
+    await new Promise(accept => setTimeout(accept, 25));
+  }
+}
+
+async function withLeasedDatabaseFileLock<T>(uri: vscode.Uri | undefined, task: () => Promise<T>): Promise<T> {
+  if (!uri) return task(); // ディスクを持たないストア（テスト等）
+  if (uri.scheme !== "file") throw new Error("共有データベースにはfileスキームの保存領域が必要です。");
+  const path = `${uri.fsPath}.lock`, token = `${process.pid}:${randomUUID()}`;
+  const deadline = Date.now() + 10_000;
+  while (true) {
+    let handle;
+    try { handle = await open(path, "wx"); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      await recoverAbandonedLock(path);
+      if (Date.now() >= deadline) throw new Error("共有データの保存が使用中です。しばらく待って再実行してください。");
+      await new Promise(resolve => setTimeout(resolve, 25));
+      continue;
+    }
+    const owned = handle;
+    const heartbeat = setInterval(() => {
+      const now = new Date();
+      void owned.utimes(now, now).catch(() => undefined);
+    }, LOCK_HEARTBEAT_MS);
+    try {
+      await owned.writeFile(token);
+      return await task();
+    } finally {
+      clearInterval(heartbeat);
+      await owned.close();
+      // 回収済み（長時間停止した後など）で既に無い・他の所有者に替わっている場合は消さない。
+      const owner = await readFile(path, "utf8").catch(() => undefined);
+      if (owner === token) await unlink(path).catch(() => undefined);
+    }
+  }
+}
+
+/** 終了したプロセス、または更新が止まったロックを回収する。内容不明・権限不足でも、更新が止まっていれば回収する。 */
+async function recoverAbandonedLock(path: string): Promise<void> {
+  const recoveryPath = `${path}.recovery`;
+  if (await isOlderThan(recoveryPath, RECOVERY_STALE_MS)) await unlink(recoveryPath).catch(() => undefined);
+  let recovery;
+  try {
+    // 回復処理同士の競合で、新しい所有者のロックを消さないようにする。
+    recovery = await open(recoveryPath, "wx");
+    const owner = await readFile(path, "utf8"), pid = Number(owner.split(":")[0]);
+    let ownerExited = false;
+    if (Number.isSafeInteger(pid) && pid > 0) {
+      try { process.kill(pid, 0); }
+      catch (check) { ownerExited = (check as NodeJS.ErrnoException).code === "ESRCH"; }
+    }
+    if (ownerExited || await isOlderThan(path, LOCK_STALE_MS)) await unlink(path);
+  } catch { /* 別の所有者による解放・更新を次の試行で確認する */ }
+  finally { if (recovery) { await recovery.close(); await unlink(recoveryPath).catch(() => undefined); } }
+}
+
+async function isOlderThan(path: string, ageMs: number): Promise<boolean> {
+  try { return Date.now() - (await stat(path)).mtimeMs >= ageMs; }
+  catch { return false; }
+}

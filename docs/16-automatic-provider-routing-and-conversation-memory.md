@@ -585,3 +585,9 @@ OrcaRouterのAuto RouterやFrontier Escalationは、完全自動型のOrca内部
 - [OrcaRouter Auto Router](https://docs.orcarouter.ai/routing/auto-router)
 - [OrcaRouter Session Affinity](https://docs.orcarouter.ai/routing/session-affinity)
 - [OrcaRouter Frontier Escalation](https://docs.orcarouter.ai/routing/frontier-escalation)
+
+## 現在の課題と送信区分の扱い
+
+自動助言が参照する課題の原文・制約・未解決点は、会話ごとの追加コンテキストで利用者が確認・更新する。手動相談の履歴から自動抽出して現在の要件として復元しない。追加コンテキストを消したときは、過去の会話から課題を補わない。
+
+ローカル限定の会話は、通常の会話メモリ・圧縮・ナレッジ下書きの生成で共通の送信判定（`ConversationTransmissionPolicy`）を使う。判定は2段階とする。ローカルLLMで作成した会話は、ローカルLLM（LM Studio・Ollama。LAN上の接続先を含み、名前に cloud を含むクラウド提供モデルを除く）へは送れ、クラウドの接続先へは送らない。ローカル限定の参照資料を含む会話は、このPC上（localhost・127.0.0.1・[::1]）と確認できたローカルLLMにだけ送る。ナレッジにも送信区分を保持し、ローカル限定の項目はローカルLLMの接続中にだけ再利用する。旧ローカルモデル由来のナレッジも安全側でローカル限定として扱う。共通ナレッジを有効化しても、クラウドへの送信許可にはならない。

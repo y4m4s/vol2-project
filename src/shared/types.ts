@@ -156,6 +156,7 @@ export type GoodFeedbackReason =
   | "concrete"
   | "well_structured"
   | "right_depth"
+  | "comparison_helpful"
   | "guided_thinking"
   | "other";
 
@@ -163,6 +164,7 @@ export type BadFeedbackReason =
   | "too_long"
   | "off_topic"
   | "gives_answer"
+  | "comparison_unhelpful"
   | "too_vague"
   | "other";
 
@@ -452,6 +454,7 @@ export interface AutoAdviceState {
 }
 
 export interface KnowledgeListItem {
+  localOnly?: boolean;
   id: string;
   title: string;
   summary: string;
@@ -538,6 +541,7 @@ export interface NavigatorViewModel {
   conversationHistory: ConversationEntry[];
   pendingFeedbackEntryId?: string;
   pendingFeedbackRating?: FeedbackRating;
+  pendingFeedbackHasComparison?: boolean;
   currentRequestPlan: RequestPlanSnapshot;
   settings: NavigatorSettings;
   /** 学習プロファイル（globalState）。設定画面の「学習プロファイル」で編集する */

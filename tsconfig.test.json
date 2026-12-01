@@ -108,6 +108,7 @@
     "test/StuckDetectionCoordinator.test.ts",
     "test/LearningSupport.test.ts",
     "test/LearningHistory.test.ts",
+    "test/SharedStorage.test.ts",
     "test/ComparisonPolicy.test.ts",
     "test/LearningProfile.test.ts"
   ]

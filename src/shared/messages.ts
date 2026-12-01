@@ -177,7 +177,7 @@ export function parseWebviewMessage(value: unknown): WebviewToExtension | undefi
       return isBoundedString(value.id, 1, 200) && (value.rating === "good" || value.rating === "bad")
         ? value as WebviewToExtension : undefined;
     case "submitFeedback":
-      return Array.isArray(value.reasons) && value.reasons.length >= 1 && value.reasons.length <= 6 &&
+      return Array.isArray(value.reasons) && value.reasons.length >= 1 && value.reasons.length <= 7 &&
         value.reasons.every((reason) => FEEDBACK_REASONS.has(reason)) &&
         isBoundedString(value.comment, 0, 1_000) ? value as WebviewToExtension : undefined;
     case "updateKnowledge":

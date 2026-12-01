@@ -65,7 +65,7 @@ export function LearningProfileSettings({
   return (
     <>
       <div className="setting-item">
-        <SettingTitle icon="history" help="比較のクリック・却下・Good/Badから再提示の間隔を調整し、解決したつまずきの種類・診断コード・所要時間をローカルに保存します。本文・ファイルパスは保存せず、AIや外部へ送信しません。オフにすると収集・頻度調整を停止します。保存済みの履歴は削除ボタンで消せます。">学習支援の履歴と頻度調整</SettingTitle>
+        <SettingTitle icon="history" help="比較への明示評価と最近の却下から再提示の間隔を調整します。クリックは有用性の評価には使いません。また、解決したつまずきの種類・診断コード・所要時間をローカルに保存します。本文・ファイルパスは保存せず、AIや外部へ送信しません。オフにすると収集・頻度調整を停止します。保存済みの履歴は削除ボタンで消せます。">学習支援の履歴と頻度調整</SettingTitle>
         <div className="choice-options mode-options" role="group" aria-label="学習支援の履歴と頻度調整">
           {[false, true].map(enabled => <button key={String(enabled)} type="button"
             className={`choice-option ${value.learningHistoryEnabled === enabled ? "selected" : ""}`}

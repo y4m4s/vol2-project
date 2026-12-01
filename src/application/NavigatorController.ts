@@ -1,4 +1,5 @@
 import type { LearningComparison } from "../services/LearningHistory";
+import { conversationDestination } from "../services/ConversationTransmissionPolicy";
 import * as vscode from "vscode";
 import { guidanceContentDepth } from "../services/GuidanceDepthPolicy";
 import { randomUUID } from "node:crypto";
@@ -18,7 +19,7 @@ import type { AutomaticGuidanceObservation, AutomaticGuidanceFocus } from "../sh
 import { ConversationStore } from "../services/ConversationStore";
 import { ConnectionService } from "../services/ConnectionService";
 import { KnowledgeStore, type KnowledgeRecord } from "../services/KnowledgeStore";
-import { FeedbackStore } from "../services/FeedbackStore";
+import { FeedbackStore, type FeedbackTendencyScope } from "../services/FeedbackStore";
 import { RequestPlanner, PreparedGuidanceRequest } from "../services/RequestPlanner";
 import { SettingsService } from "../services/SettingsService";
 import { SingleFlightGate } from "../services/SingleFlightGate";
@@ -66,6 +67,7 @@ import {
   resolveComparisonRequest,
   checkSuggestionClick,
   resolveSuggestionBackground,
+  mentionsLanguage,
   suggestionStillApplies,
   type ComparisonEvidence,
   type ComparisonResolution,
@@ -162,6 +164,7 @@ export class NavigatorController implements vscode.Disposable {
   private readonly lmStudioCoordinator: LmStudioCoordinator;
   private readonly conversationCoordinator: ConversationCoordinator;
   private readonly navigationCoordinator: NavigationCoordinator;
+  private unavailableSharedStores?: Set<string>;
   private readonly feedbackCoordinator: FeedbackCoordinator;
   private readonly knowledgeCoordinator: KnowledgeCoordinator;
   private readonly requestPlanCoordinator: RequestPlanCoordinator;
@@ -282,7 +285,7 @@ export class NavigatorController implements vscode.Disposable {
           conversationMemory: plan.kind === "always" || this.sessionStore.getState().screen === "main" ? undefined : this.conversationMemoryCoordinator.preview(
             this.settingsService.getSettings(), this.protectReferenceHistory(this.sessionStore.getState().conversationHistory), this.sessionStore.getState().activeConversationStreamId),
           knowledgeItems: this.findReusableKnowledge(context),
-          feedbackTendency: plan.kind === "always" ? undefined : this.feedbackStore.getTendencySummary({
+          feedbackTendency: plan.kind === "always" ? undefined : this.currentFeedbackTendency({
             kind: plan.kind, assistanceDepth: plan.assistanceDepth, slashCommand: plan.slashCommand
           }),
           learnerBackground: this.resolveComparison(plan.kind, plan.slashCommand, userPrompt, context.activeFileLanguage).background
@@ -347,9 +350,9 @@ export class NavigatorController implements vscode.Disposable {
         navigateBack: () => this.navigationCoordinator.navigateBack(),
         createGuidanceCard: (entry) => this.createGuidanceCard(entry),
         persistConversation: () => this.conversationCoordinator.persist(),
-        onFeedbackSaved: async (entry, rating) => {
+        onFeedbackSaved: async (entry, rating, reasons) => {
           if (this.getLearningProfile().learningHistoryEnabled) {
-            await this.saveLearningHistory(() => this.feedbackStore.learningHistory?.rateAnswer(entry.id, rating));
+            await this.saveLearningHistory(() => this.feedbackStore.learningHistory?.rateAnswer(entry.id, rating, reasons.includes(rating === "good" ? "comparison_helpful" : "comparison_unhelpful")));
           }
           try { await this.providerRoutingCoordinator.recordFeedback(entry, rating); }
           catch (error) { this.diagnostic({ event: "provider_evaluation_persistence_failed", operation: "feedback",
@@ -553,6 +556,8 @@ export class NavigatorController implements vscode.Disposable {
       conversationHistory: state.conversationHistory,
       pendingFeedbackEntryId: state.pendingFeedbackEntryId,
       pendingFeedbackRating: state.pendingFeedbackRating,
+      pendingFeedbackHasComparison: Boolean(state.pendingFeedbackEntryId &&
+        this.feedbackStore.learningHistory?.hasComparisonAnswer?.(state.pendingFeedbackEntryId)),
       currentRequestPlan,
       settings,
       learningProfile: this.getLearningProfile(),
@@ -869,7 +874,7 @@ export class NavigatorController implements vscode.Disposable {
     const evidence = profile.knownLanguages.length ? this.collectComparisonEvidence(topic) : undefined;
     const resolution: ComparisonResolution = resolveComparisonRequest({
       profile, kind, slashCommand, userPrompt, activeLanguageId, evidence, recentlyShown: this.comparisonShownAt,
-      comparisonIntervals: profile.learningHistoryEnabled ? this.feedbackStore.learningHistory?.comparisonIntervals() : undefined
+      comparisonIntervals: profile.learningHistoryEnabled && !this.unavailableSharedStores?.has("feedback") ? this.feedbackStore.learningHistory?.comparisonIntervals() : undefined
     });
     if (resolution.action === "notice") return { notice: resolution.message, userPrompt };
     if (resolution.action === "background") {
@@ -915,7 +920,7 @@ export class NavigatorController implements vscode.Disposable {
   }
 
   /**
-   * 回答の後始末。比較を実際に提示した（回答に比較の言語名が含まれる）ときと、チップを出したときに、
+   * 回答の後始末。比較を実際に提示した（回答が比較の言語名・別名に言及した。別の語の一部は除く）ときと、チップを出したときに、
    * 同じ比較を繰り返さないよう時刻を記録する。新しい回答が出たら、前のチップは消す。
    */
   private async completeComparison(options: GuidanceExecutionOptions, adviceText: string | undefined, entryId: string): Promise<void> {
@@ -923,7 +928,7 @@ export class NavigatorController implements vscode.Disposable {
     if (!adviceText) return;
     const now = Date.now();
     const background = options.learnerBackground;
-    if (background?.concept && adviceText.includes(background.compareLanguageLabel)) {
+    if (background?.concept && mentionsLanguage(adviceText, background.compareLanguageId)) {
       if (background.targetLanguageId) await this.saveLearningHistory(() => this.feedbackStore.learningHistory?.recordAnswer(entryId, {
         target: background.targetLanguageId!, concept: background.concept!.id, language: background.compareLanguageId
       }));
@@ -1682,6 +1687,10 @@ export class NavigatorController implements vscode.Disposable {
     this.patchGuidanceSession({ requestState: "preparing_guidance", guidanceCompleted: false, guidanceCompletedStreamId: undefined });
 
     try {
+      // 更新失敗でも相談は続けるが、削除・許可変更を確認できない補助データは送らない。
+      const refreshed = await Promise.allSettled([this.feedbackStore?.refresh?.(), this.knowledgeStore?.refresh?.(), this.providerEvaluationStore?.refresh?.()]);
+      this.unavailableSharedStores = new Set(["feedback", "knowledge", "routing"].filter((_, index) => refreshed[index].status === "rejected"));
+      if (this.unavailableSharedStores.size) this.writeDiagnostic({ event: "shared_storage_refresh_failed" });
       const options = typeof optionsOrFactory === "function"
         ? await optionsOrFactory()
         : optionsOrFactory;
@@ -1938,7 +1947,7 @@ export class NavigatorController implements vscode.Disposable {
       assistanceDepth: guidanceContentDepth(this.connectionService.getProviderId(), assistanceDepth),
       modelProfile: deriveModelProfile(this.connectionService.getConnectedModel()?.profileSource),
       knowledgeItems,
-      feedbackTendency: options.kind === "always" ? undefined : this.feedbackStore.getTendencySummary({ kind: options.kind, assistanceDepth, slashCommand: options.slashCommand }),
+      feedbackTendency: options.kind === "always" ? undefined : this.currentFeedbackTendency({ kind: options.kind, assistanceDepth, slashCommand: options.slashCommand }),
       learnerBackground: options.learnerBackground
     });
 
@@ -2015,7 +2024,7 @@ export class NavigatorController implements vscode.Disposable {
         knowledgeItems,
         feedbackTendency: options.kind === "always"
           ? undefined
-          : this.feedbackStore.getTendencySummary({
+          : this.currentFeedbackTendency({
               kind: options.kind,
               assistanceDepth,
               slashCommand: options.slashCommand
@@ -2470,9 +2479,16 @@ export class NavigatorController implements vscode.Disposable {
     return this.referenceContext?.protectHistory(entries) ?? [...entries];
   }
 
+  private currentFeedbackTendency(scope: FeedbackTendencyScope) {
+    if (this.unavailableSharedStores?.has("feedback")) return undefined;
+    return this.feedbackStore.getTendencySummary(scope);
+  }
+
   private findReusableKnowledge(context: GuidanceContext): KnowledgeRecord[] {
+    if (this.unavailableSharedStores?.has("knowledge")) return [];
     return this.knowledgeStore.findReusable(context, 3, record =>
-      !record.referenceSourceIds?.length || Boolean(this.referenceContext?.canReuseReferenceSources(record.referenceSourceIds)));
+      (!record.localOnly || conversationDestination(this.connectionService.getConnectedModel()).local) &&
+      (!record.referenceSourceIds?.length || Boolean(this.referenceContext?.canReuseReferenceSources(record.referenceSourceIds))));
   }
 
   private clearSelectionAfterContextCapture(kind: GuidanceKind, context: GuidanceContext): void {

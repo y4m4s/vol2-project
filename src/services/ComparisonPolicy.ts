@@ -163,6 +163,15 @@ export function findLanguageMentions(text: string): LanguageMention[] {
   return mentions.sort((a, b) => a.start - b.start);
 }
 
+/**
+ * 回答が比較に使う言語へ言及したか（比較を実際に提示したかの判定）。
+ * 別名に加えて表示名（「C」など）も数えるが、別の語の一部（JavaScript の Java、CSS の C、Google の Go）は数えない。
+ */
+export function mentionsLanguage(text: string, languageId: LanguageFamilyId): boolean {
+  const label = aliasPattern([languageLabel(languageId)], "");
+  return (label?.test(text) ?? false) || findLanguageMentions(text).some((mention) => mention.languageId === languageId);
+}
+
 /** トークン全体が1つの言語名・別名と一致すれば、その言語を返す（`/compare` の引数用）。 */
 export function matchLanguageToken(token: string): LanguageFamilyId | undefined {
   const mention = findLanguageMentions(token).find((item) => item.start === 0 && item.end === token.length);

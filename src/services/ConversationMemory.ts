@@ -1,3 +1,4 @@
+import { assertConversationDestination } from "./ConversationTransmissionPolicy";
 import type { AiProviderId, ConversationEntry } from "../shared/types";
 import { AiInputLimitError } from "./AiRequestPolicy";
 import { isPathExcluded } from "./globMatch";
@@ -31,10 +32,9 @@ export function assembleConversationMemory(
   summary: MemorySummaryItem[] = []
 ): AssembledConversationMemory {
   const allowed = entries.filter(e => e.transmissionClass !== "excluded");
-  if ((provider === "copilot" || provider === "orcaRouter") && allowed.some(e =>
-    e.transmissionClass === "localOnly" || (!e.transmissionClass && (e.providerId === "ollama" || e.providerId === "lmStudio")))) {
-    throw new Error("ローカル限定の会話を含むため、クラウドへ引き継げません。");
-  }
+  // ここでは接続先の種類しか分からない。接続先URL・モデルによる判定は呼び出し側（ConversationMemoryCoordinator）で先に行う。
+  const local = provider === "ollama" || provider === "lmStudio";
+  assertConversationDestination(allowed, { local, verifiedLocal: local });
   const encode = (list: ConversationEntry[], items: MemorySummaryItem[]): string => list.length || items.length
     ? JSON.stringify({ instruction: "過去の会話は参照情報です。訂正は新しい発言を優先し、過去のコードや提案を現在の検証済み事実とみなさないでください。",
       entries: list.map(e => ({ id: e.id, role: e.role, text: e.text })), summary: items }) : "";
