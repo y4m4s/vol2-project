@@ -87,3 +87,23 @@ test("履歴テーブルを再作成しても既存データを保ち、反応�
   assert.equal(h.history.summary().reactions, 1000);
   assert.equal(h.database().exec("SELECT COUNT(*) FROM learning_reactions WHERE id IN ('0','1')")[0].values[0][0], 0);
 });
+
+test("苦手分野: 2回以上解決した診断コードを回数・平均所要時間の順に最大5件。コードなし・取り消した解決は数えない", async t => {
+  const h = await harness(); t.after(() => h.store.dispose());
+  const resolve = (id: string, code: string | undefined, sec: number) => h.history.resolve(id, "diagnostic", code, sec * 1000);
+  await resolve("a1", "2322", 60); await resolve("a2", "2322", 180); await resolve("a3", "2322", 120);
+  await resolve("b1", "2304", 600); await resolve("b2", "2304", 600);
+  await resolve("c1", "7006", 30); await resolve("c2", "7006", 40);
+  await resolve("d1", "1005", 999);
+  await resolve("n1", undefined, 50); await resolve("n2", undefined, 50);
+  await resolve("r1", "9999", 10); await resolve("r2", "9999", 10); await h.history.reopen("r2");
+  assert.deepEqual(h.history.weakAreas(), [
+    { code: "2322", count: 3, averageDurationSec: 120 },
+    { code: "2304", count: 2, averageDurationSec: 600 },
+    { code: "7006", count: 2, averageDurationSec: 35 }
+  ]);
+  for (let i = 0; i < 6; i++) { await resolve(`x${i}a`, `E${i}`, 1); await resolve(`x${i}b`, `E${i}`, 1); }
+  assert.equal(h.history.weakAreas().length, 5);
+  await h.history.clear();
+  assert.deepEqual(h.history.weakAreas(), []);
+});

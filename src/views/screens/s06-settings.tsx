@@ -556,6 +556,10 @@ export function S06Settings() {
 
       {viewModel?.learningHistory && <div className="setting-item">
         <div className="setting-desc">学習支援の履歴: 比較への反応 {viewModel.learningHistory.reactions}件・解決したつまずき {viewModel.learningHistory.resolved}件（合計 {Math.round(viewModel.learningHistory.totalDurationSec / 60)}分）</div>
+        {viewModel.learningHistory.weakAreas.length > 0 && <div className="setting-desc">
+          苦手分野（2回以上解決したエラーの診断コード）: {viewModel.learningHistory.weakAreas
+            .map(area => `${area.code} ${area.count}回・平均${formatLearningDuration(area.averageDurationSec)}`).join(" / ")}
+        </div>}
         <ConfirmDeleteButton className="learning-dismissed-reset" ariaLabel="学習支援の履歴を削除" disabled={viewModel.requestState !== "idle"} onConfirm={() => send({ type: "clearLearningHistory" })} label="学習支援の履歴を削除" />
       </div>}
       <LearningProfileSettings
@@ -722,6 +726,10 @@ function ProviderSettingsHeading({ providerId }: { providerId: AiProviderId }) {
       {PROVIDER_LABELS[providerId]} の設定
     </div>
   );
+}
+
+function formatLearningDuration(seconds: number): string {
+  return seconds < 60 ? `${seconds}秒` : `${Math.round(seconds / 60)}分`;
 }
 
 function toLearningProfileDraft(profile?: LearningProfileDraft): LearningProfileDraft {

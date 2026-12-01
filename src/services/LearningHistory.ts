@@ -1,6 +1,8 @@
 /** 本文・パスを持たない、ローカルの学習支援履歴。 */
 export interface LearningComparison { target: string; concept: string; language: string }
 export interface LearningHistorySummary { reactions: number; resolved: number; totalDurationSec: number }
+/** 苦手分野: 解決したつまずきを診断コードごとに集計したもの */
+export interface LearningWeakArea { code: string; count: number; averageDurationSec: number }
 interface Statement {
   bind(values: (string | number | null)[]): boolean;
   step(): boolean;
@@ -59,6 +61,13 @@ export class LearningHistory {
     const row = this.rows(`SELECT (SELECT COUNT(*) FROM learning_reactions) AS reactions,
       COUNT(*) AS resolved, COALESCE(SUM(duration_sec), 0) AS duration FROM learning_resolutions`)[0];
     return { reactions: Number(row.reactions), resolved: Number(row.resolved), totalDurationSec: Number(row.duration) };
+  }
+  /** 2回以上解決した診断コードを、回数・平均所要時間の多い順に返す。コードのない診断は数えない。 */
+  public weakAreas(limit = 5): LearningWeakArea[] {
+    return this.rows(`SELECT code, COUNT(*) AS count, AVG(duration_sec) AS average FROM learning_resolutions
+      WHERE kind = 'diagnostic' AND code IS NOT NULL GROUP BY code HAVING COUNT(*) >= 2
+      ORDER BY count DESC, average DESC, code LIMIT ?`, [limit])
+      .map(row => ({ code: String(row.code), count: Number(row.count), averageDurationSec: Math.round(Number(row.average)) }));
   }
   public comparisonIntervals(): Map<string, number> {
     const result = new Map<string, number>();

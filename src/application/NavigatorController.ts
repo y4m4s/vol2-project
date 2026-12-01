@@ -556,7 +556,8 @@ export class NavigatorController implements vscode.Disposable {
       currentRequestPlan,
       settings,
       learningProfile: this.getLearningProfile(),
-      learningHistory: this.feedbackStore.learningHistory?.summary(),
+      learningHistory: this.feedbackStore.learningHistory
+        ? { ...this.feedbackStore.learningHistory.summary(), weakAreas: this.feedbackStore.learningHistory.weakAreas() } : undefined,
       learningSuggestion: this.getVisibleLearningSuggestion(),
       knowledgeItems: this.initialized ? this.knowledgeCoordinator.buildItems(state) : [],
       selectedKnowledge: this.initialized ? this.knowledgeCoordinator.buildSelected(state) : undefined,
