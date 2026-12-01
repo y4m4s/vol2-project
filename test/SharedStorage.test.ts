@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { withDatabaseFileLock } from "../src/services/DatabaseFileLock";
+import { databaseLockEndpoint, LOCK_KEY_FILE, withDatabaseFileLock, withLeasedDatabaseFileLock } from "../src/services/DatabaseFileLock";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import Module from "node:module";
@@ -124,7 +125,7 @@ test("旧ローカルナレッジの送信区分と、時刻のない旧反応�
   assert.equal(feedback.learningHistory.comparisonIntervals().size, 0);
 });
 
-const { assertConversationDestination, conversationDestination } = require("../src/services/ConversationTransmissionPolicy") as typeof import("../src/services/ConversationTransmissionPolicy");
+const { assertConversationDestination, conversationDestination } = require("../src/shared/conversationTransmission") as typeof import("../src/shared/conversationTransmission");
 
 test("旧ロックのPIDが再利用されていてもIPC排他は妨げられない", { skip: process.platform !== "win32" && process.platform !== "linux" }, async t => {
   const h = await fixture(t), db = path.join(h.root, "feedback.sqlite"), lock = `${db}.lock`;
@@ -238,4 +239,74 @@ test("会話DBへの削除保存が失敗したら、会話と削除IDキュー�
   internals.persist = async () => { throw new Error("disk full"); };
   await assert.rejects(store.acknowledgeFeedbackDeletions(["rollback"]), /disk full/);
   assert.deepEqual(store.listPendingFeedbackDeletionIds(), ["rollback"]);
+});
+
+test("ナレッジの送信区分も共通の判定を使い、Ollamaのクラウドモデルで作った下書きはローカル限定にしない", async t => {
+  const h = await fixture(t), knowledge = new KnowledgeStore(h.uri); h.stores.push(knowledge); await knowledge.initialize();
+  const base = { title: "lesson", summary: "summary", body: "body" };
+  assert.equal((await knowledge.create({ ...base, providerId: "lmStudio", modelId: "qwen" })).localOnly, true);
+  assert.equal((await knowledge.create({ ...base, providerId: "ollama", modelId: "gpt-oss:120b-cloud" })).localOnly, false);
+  assert.equal((await knowledge.create({ ...base, providerId: "ollama", modelId: "gpt-oss:120b-cloud", localOnly: true })).localOnly, true);
+  assert.equal((await knowledge.create({ ...base, providerId: "copilot", modelId: "gpt" })).localOnly, false);
+});
+
+test("排他用の名前は利用者だけが読める鍵から作り、保存先のパスだけからは推測できない", async t => {
+  const a = await fixture(t), b = await fixture(t);
+  const fileA = path.join(a.root, "feedback.sqlite"), sameNameInB = path.join(b.root, "feedback.sqlite");
+  const first = await databaseLockEndpoint(fileA);
+  assert.equal(await databaseLockEndpoint(fileA), first, "同じ保存先・同じ鍵なら同じ名前（別プロセスでも一致する）");
+  assert.notEqual(await databaseLockEndpoint(path.join(a.root, "knowledge.sqlite")), first);
+  const unsalted = createHash("sha256").update(process.platform === "win32" ? path.resolve(fileA).toLowerCase() : path.resolve(fileA)).digest("hex");
+  assert.ok(!first.includes(unsalted));
+  const secret = (await fs.readFile(path.join(a.root, LOCK_KEY_FILE), "utf8")).trim();
+  assert.match(secret, /^[0-9a-f]{64}$/);
+  assert.notEqual((await fs.readFile(path.join(b.root, LOCK_KEY_FILE), "utf8").catch(() => "")).trim(), secret);
+  await databaseLockEndpoint(sameNameInB);
+  assert.notEqual((await fs.readFile(path.join(b.root, LOCK_KEY_FILE), "utf8")).trim(), secret, "鍵は保存先フォルダごとにランダム");
+  if (process.platform !== "win32") assert.equal((await fs.stat(path.join(a.root, LOCK_KEY_FILE))).mode & 0o777, 0o600);
+});
+
+test("作成途中で壊れたまま残った鍵ファイルは作り直す", async t => {
+  const h = await fixture(t), keyFile = path.join(h.root, LOCK_KEY_FILE);
+  await fs.writeFile(keyFile, "");
+  const past = new Date(Date.now() - 60_000); await fs.utimes(keyFile, past, past);
+  const endpoint = await databaseLockEndpoint(path.join(h.root, "feedback.sqlite"));
+  assert.ok(endpoint.includes("navicom-db-"));
+  assert.match((await fs.readFile(keyFile, "utf8")).trim(), /^[0-9a-f]{64}$/);
+});
+
+test("ファイル方式（macOS等）: PIDが再利用されていても、更新の止まったロックは回収する", async t => {
+  const h = await fixture(t), db = path.join(h.root, "feedback.sqlite"), lock = `${db}.lock`;
+  await fs.writeFile(lock, `${process.ppid}:stale`);
+  const past = new Date(Date.now() - 60_000); await fs.utimes(lock, past, past);
+  const started = Date.now();
+  assert.equal(await withLeasedDatabaseFileLock(new Uri(db) as never, async () => "ok"), "ok");
+  assert.ok(Date.now() - started < 2_000);
+  await assert.rejects(fs.stat(lock));
+});
+
+test("ファイル方式（macOS等）: 回収中に異常終了して残った回収用ファイルがあっても回収する", async t => {
+  const h = await fixture(t), db = path.join(h.root, "feedback.sqlite"), lock = `${db}.lock`;
+  await fs.writeFile(lock, "999999:dead"); await fs.writeFile(`${lock}.recovery`, "");
+  const past = new Date(Date.now() - 60_000); await fs.utimes(`${lock}.recovery`, past, past);
+  const started = Date.now();
+  assert.equal(await withLeasedDatabaseFileLock(new Uri(db) as never, async () => "ok"), "ok");
+  assert.ok(Date.now() - started < 2_000);
+});
+
+test("ファイル方式（macOS等）: 保持中は更新時刻を進め、待っている側は解放まで取得しない", { timeout: 15_000 }, async t => {
+  const h = await fixture(t), db = path.join(h.root, "feedback.sqlite"), lock = `${db}.lock`;
+  let firstMtime = 0, lastMtime = 0;
+  const order: string[] = [];
+  const first = withLeasedDatabaseFileLock(new Uri(db) as never, async () => {
+    firstMtime = (await fs.stat(lock)).mtimeMs;
+    await new Promise(resolve => setTimeout(resolve, 2_600));
+    lastMtime = (await fs.stat(lock)).mtimeMs;
+    order.push("first-end");
+  });
+  await new Promise(resolve => setTimeout(resolve, 100));
+  await withLeasedDatabaseFileLock(new Uri(db) as never, async () => { order.push("second"); });
+  await first;
+  assert.ok(lastMtime > firstMtime);
+  assert.deepEqual(order, ["first-end", "second"]);
 });

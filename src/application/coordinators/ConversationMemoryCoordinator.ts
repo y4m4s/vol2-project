@@ -1,4 +1,4 @@
-import { assertConversationDestination, conversationDestination } from "../../services/ConversationTransmissionPolicy";
+import { assertConversationDestination, conversationDestination } from "../../shared/conversationTransmission";
 import * as vscode from "vscode";
 import type { ConversationEntry, NavigatorSettings } from "../../shared/types";
 import type { ConnectedProviderModel, ConnectionService } from "../../services/ConnectionService";

@@ -1,4 +1,4 @@
-import { assertConversationDestination, conversationDestination, isLocalOnlyConversationEntry } from "../../services/ConversationTransmissionPolicy";
+import { assertConversationDestination, conversationDestination, isLocalOnlyConversationEntry } from "../../shared/conversationTransmission";
 import { AdviceService } from "../../services/AdviceService";
 import { ConnectionService } from "../../services/ConnectionService";
 import { ConversationStore } from "../../services/ConversationStore";

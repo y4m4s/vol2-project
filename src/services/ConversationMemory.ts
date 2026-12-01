@@ -1,4 +1,4 @@
-import { assertConversationDestination } from "./ConversationTransmissionPolicy";
+import { assertConversationDestination } from "../shared/conversationTransmission";
 import type { AiProviderId, ConversationEntry } from "../shared/types";
 import { AiInputLimitError } from "./AiRequestPolicy";
 import { isPathExcluded } from "./globMatch";

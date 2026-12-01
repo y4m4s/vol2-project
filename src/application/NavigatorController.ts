@@ -1,5 +1,5 @@
 import type { LearningComparison } from "../services/LearningHistory";
-import { conversationDestination } from "../services/ConversationTransmissionPolicy";
+import { conversationDestination, newEntryTransmissionClass } from "../shared/conversationTransmission";
 import * as vscode from "vscode";
 import { guidanceContentDepth } from "../services/GuidanceDepthPolicy";
 import { randomUUID } from "node:crypto";
@@ -1989,7 +1989,7 @@ export class NavigatorController implements vscode.Disposable {
       const userEntry = nextHistory.at(-1)!;
       pushedUserEntry = userEntry;
       userEntry.providerId = this.connectionService.getProviderId();
-      userEntry.transmissionClass = referenceLocalOnly || userEntry.providerId === "ollama" || userEntry.providerId === "lmStudio" ? "localOnly" : "cloudAllowed";
+      userEntry.transmissionClass = newEntryTransmissionClass(conversationDestination(this.connectionService.getConnectedModel()), referenceLocalOnly);
       if (prepared.context.referenceDocuments?.length || referenceLocalOnly || prepared.requestPlan.referenceSourceIds?.length) userEntry.requestPlan = prepared.requestPlan;
     }
 
@@ -2156,7 +2156,7 @@ export class NavigatorController implements vscode.Disposable {
       this.conversationCoordinator.setGuidanceContext(assistantEntry.id, prepared.context);
       assistantEntry.routeReason = route.reason;
       assistantEntry.routingTaskPurpose = route.taskProfile.purpose;
-      assistantEntry.transmissionClass = referenceLocalOnly || history.some(e => e.transmissionClass === "localOnly") || responseModel?.providerId === "ollama" || responseModel?.providerId === "lmStudio" ? "localOnly" : "cloudAllowed";
+      assistantEntry.transmissionClass = newEntryTransmissionClass(conversationDestination(responseModel), referenceLocalOnly, history);
       const updatedHistory = [...latestState.conversationHistory, assistantEntry];
 
       this.patchGuidanceSession({

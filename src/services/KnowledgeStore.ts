@@ -1,4 +1,5 @@
 import { withDatabaseFileLock } from "./DatabaseFileLock";
+import { conversationDestination } from "../shared/conversationTransmission";
 import * as path from "path";
 import * as vscode from "vscode";
 import { randomUUID } from "node:crypto";
@@ -141,7 +142,8 @@ export class KnowledgeStore implements vscode.Disposable {
     return this.mutate(async () => {
       const now = new Date().toISOString();
       const record: KnowledgeRecord = {
-        localOnly: input.localOnly === true || input.providerId === "ollama" || input.providerId === "lmStudio",
+        // 下書きを作ったモデルも、会話の送信区分と同じ判定でローカルLLMかを決める（Ollamaのクラウドモデルは含めない）。
+        localOnly: input.localOnly === true || Boolean(input.providerId && conversationDestination({ providerId: input.providerId, modelId: input.modelId ?? "" }).local),
         referenceSourceIds: this.normalizeReferenceSources(input.referenceSourceIds ?? []),
         id: this.createId(),
         title: this.normalizeTitle(input.title),

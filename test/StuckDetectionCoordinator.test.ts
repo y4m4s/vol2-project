@@ -158,3 +158,17 @@ test("設定の保存（refresh）で、除外した文書の追跡をやめる"
   assert.equal(logs.length, 0);
   coordinator.dispose();
 });
+
+test("検知器のイベントを、記録と同じ順でホストの onEvent にも渡す（学習履歴への入口）", () => {
+  const env = setup();
+  const received: string[] = [];
+  Object.assign((env.coordinator as unknown as { host: Record<string, unknown> }).host, { onEvent: (event: { type: string; to?: string }) => {
+    received.push(event.type === "transition" ? `transition:${event.to}` : event.type);
+  } });
+  struggle(env);
+  env.coordinator.dispose();
+  const logged = env.logs.filter(entry => String(entry.event).startsWith("stuck_") && entry.event !== "stuck_detection_toggled")
+    .map(entry => entry.event === "stuck_assessment" ? `transition:${entry.to}` : String(entry.event).replace("stuck_", ""));
+  assert.ok(received.length > 0);
+  assert.deepEqual(received, logged);
+});

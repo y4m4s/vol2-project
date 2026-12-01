@@ -1597,3 +1597,45 @@ test("読み直し失敗時は現在のコードで回答し、更新を確認�
   const driver = h.driver as unknown as { currentFeedbackTendency(scope: { kind: "manual" }): unknown };
   assert.equal(driver.currentFeedbackTendency({ kind: "manual" }), undefined);
 });
+
+test("Phase 4: 実際の検知器の解決・再発・再解決を、履歴には1件の解決として記録し、つまずかなかった診断は記録しない", async () => {
+  const { StuckSignalTracker, diagnosticKindKey } = require("../src/services/StuckSignalTracker") as typeof import("../src/services/StuckSignalTracker");
+  const calls: string[] = [];
+  const driver = Object.create(NavigatorController.prototype) as { recordStuckHistoryEvent(event: unknown): void };
+  Object.assign(driver, {
+    learningResolutionIds: new Map(), learningStuckTopics: new Set(),
+    learningProfileService: { getProfile: () => normalizeLearningProfile({ learningHistoryEnabled: true }) },
+    diagnostic: () => {}, didChangeStateEmitter: { fire() {} },
+    feedbackStore: { learningHistory: {
+      resolve: async (id: string) => { calls.push(`resolve:${id}`); },
+      reopen: async (id: string) => { calls.push(`reopen:${id}`); }
+    } }
+  });
+  const S = 1000, DOC = "file:///workspace/user.ts", FOCUSED = { focused: true, debugging: false };
+  const kindKey = diagnosticKindKey("ts", "2322", "Type 'string' is not assignable to type 'number'.");
+  const error = (line: number) => ({ kindKey, code: "2322", severity: "error" as const, startLine: line, endLine: line });
+  const tracker = new StuckSignalTracker();
+  const feed = (events: readonly unknown[]) => events.forEach(event => driver.recordStuckHistoryEvent(event));
+  // 同じエラーの近くで書いては消すを繰り返し、Watching まで進む
+  feed(tracker.noteDiagnostics(DOC, [error(10)], 0));
+  for (let i = 0; i < 6; i++) tracker.noteEdit(DOC, [{ startLine: 10, endLine: 10, insertedLineCount: 0, insertedChars: i % 2 ? 0 : 3, deletedChars: i % 2 ? 3 : 0 }], (5 + i * 10) * S);
+  feed(tracker.evaluate(95 * S, FOCUSED));
+  // 消えて60秒で解決 → 3分以内に再発（検知器は Calm に戻す）→ もう一度消えて解決
+  feed(tracker.noteDiagnostics(DOC, [], 100 * S));
+  feed(tracker.evaluate(161 * S, FOCUSED));
+  feed(tracker.noteDiagnostics(DOC, [error(11)], 170 * S));
+  feed(tracker.noteDiagnostics(DOC, [], 175 * S));
+  feed(tracker.evaluate(236 * S, FOCUSED));
+  // 別の、すぐ直したエラー（つまずき判定に至らない）
+  const quick = diagnosticKindKey("ts", "2304", "Cannot find name 'x'.");
+  feed(tracker.noteDiagnostics(DOC, [{ kindKey: quick, code: "2304", severity: "error", startLine: 40, endLine: 40 }], 300 * S));
+  feed(tracker.noteDiagnostics(DOC, [], 305 * S));
+  feed(tracker.evaluate(366 * S, FOCUSED));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 3, calls.join(","));
+  const [first, cancel, second] = calls;
+  assert.match(first, /^resolve:/);
+  assert.equal(cancel, `reopen:${first.slice("resolve:".length)}`);
+  assert.match(second, /^resolve:/);
+  assert.notEqual(second, first);
+});

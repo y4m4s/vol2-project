@@ -1,5 +1,6 @@
 import type { ConversationEntry, NavigatorSettings } from "./types";
 import { normalizeRoutingSettings } from "./providerRouting";
+import { conversationRequirement } from "./conversationTransmission";
 
 export function canFallbackToTestedCopilot(
   settings: NavigatorSettings,
@@ -10,6 +11,5 @@ export function canFallbackToTestedCopilot(
   return routing.mode === "automatic" &&
     routing.allowedProviderIds.includes("copilot") &&
     copilotIsTested &&
-    !history.some(entry => entry.transmissionClass === "localOnly" ||
-      (!entry.transmissionClass && (entry.providerId === "lmStudio" || entry.providerId === "ollama")));
+    conversationRequirement(history) === "any";
 }

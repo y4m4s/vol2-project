@@ -1,4 +1,4 @@
-import { assertConversationDestination, conversationDestination } from "./ConversationTransmissionPolicy";
+import { assertConversationDestination, conversationDestination } from "../shared/conversationTransmission";
 import * as vscode from "vscode";
 import { createHash } from "node:crypto";
 import { guidanceContentDepth } from "./GuidanceDepthPolicy";

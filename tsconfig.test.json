@@ -109,6 +109,7 @@
     "test/LearningSupport.test.ts",
     "test/LearningHistory.test.ts",
     "test/SharedStorage.test.ts",
+    "test/ConversationTransmission.test.ts",
     "test/ComparisonPolicy.test.ts",
     "test/LearningProfile.test.ts"
   ]

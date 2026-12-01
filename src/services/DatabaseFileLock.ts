@@ -1,7 +1,7 @@
 import { open, readFile, stat, unlink } from "node:fs/promises";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:net";
-import { resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type * as vscode from "vscode";
 
 /** 所有者は保持中にこの間隔でロックの更新時刻を進める。 */
@@ -25,9 +25,7 @@ export async function withDatabaseFileLock<T>(uri: vscode.Uri | undefined, task:
   if (process.platform !== "win32" && process.platform !== "linux") return withLeasedDatabaseFileLock(uri, task);
   // OSがプロセス終了時に解放するIPCエンドポイントを排他に使う。
   // GC・デバッガ停止・スリープで更新が止まっても、実行中の所有者から奪わない。
-  const file = resolve(uri.fsPath);
-  const key = createHash("sha256").update(process.platform === "win32" ? file.toLowerCase() : file).digest("hex");
-  const endpoint = process.platform === "win32" ? `\\\\.\\pipe\\navicom-db-${key}` : `\0navicom-db-${key}`;
+  const endpoint = await databaseLockEndpoint(uri.fsPath);
   const deadline = Date.now() + 10_000;
   while (true) {
     const server = createServer(socket => socket.destroy());
@@ -44,7 +42,47 @@ export async function withDatabaseFileLock<T>(uri: vscode.Uri | undefined, task:
   }
 }
 
-async function withLeasedDatabaseFileLock<T>(uri: vscode.Uri | undefined, task: () => Promise<T>): Promise<T> {
+/** 利用者だけが読める鍵ファイル。名前付きパイプ・抽象ソケットの名前はマシン全体で共有されるため、パスだけから推測されないようにする。 */
+export const LOCK_KEY_FILE = ".navicom-lock-key";
+/** 作成途中で異常終了した鍵ファイル（空・不正）を作り直すまでの時間 */
+const LOCK_KEY_STALE_MS = 5_000;
+
+/**
+ * データベースごとの排他用エンドポイント名。保存先のパスと、保存先フォルダの鍵（ランダム256ビット）から作る。
+ * 鍵を知らない他のユーザーは同じ名前を先に使えない（共有ホストで保存を妨げられない）。
+ */
+export async function databaseLockEndpoint(fsPath: string): Promise<string> {
+  const file = resolve(fsPath);
+  const secret = await readOrCreateLockKey(dirname(file));
+  const key = createHash("sha256").update(secret).update("\n").update(process.platform === "win32" ? file.toLowerCase() : file).digest("hex");
+  return process.platform === "win32" ? `\\\\.\\pipe\\navicom-db-${key}` : `\0navicom-db-${key}`;
+}
+
+async function readOrCreateLockKey(directory: string): Promise<string> {
+  const path = join(directory, LOCK_KEY_FILE);
+  const deadline = Date.now() + 10_000;
+  while (true) {
+    try {
+      const handle = await open(path, "wx", 0o600);
+      try {
+        const secret = randomBytes(32).toString("hex");
+        await handle.writeFile(secret);
+        return secret;
+      } finally { await handle.close(); }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    const secret = (await readFile(path, "utf8").catch(() => "")).trim();
+    if (/^[0-9a-f]{64}$/.test(secret)) return secret;
+    // 作成途中の異常終了で空・不正なまま残った鍵は作り直す。書き込み中の他プロセスの分は待つ。
+    if (await isOlderThan(path, LOCK_KEY_STALE_MS)) await unlink(path).catch(() => undefined);
+    if (Date.now() >= deadline) throw new Error("共有データの排他用の鍵を準備できません。");
+    await new Promise(accept => setTimeout(accept, 25));
+  }
+}
+
+/** Windows・Linux以外で使うファイル方式（更新時刻で生存を示し、終了・停止した所有者のロックを回収する）。テストでは全OSで直接呼ぶ。 */
+export async function withLeasedDatabaseFileLock<T>(uri: vscode.Uri | undefined, task: () => Promise<T>): Promise<T> {
   if (!uri) return task(); // ディスクを持たないストア（テスト等）
   if (uri.scheme !== "file") throw new Error("共有データベースにはfileスキームの保存領域が必要です。");
   const path = `${uri.fsPath}.lock`, token = `${process.pid}:${randomUUID()}`;
