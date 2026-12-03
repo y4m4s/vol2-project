@@ -202,6 +202,7 @@ export class NavigatorController implements vscode.Disposable {
   private stuckSuggestion?: StoredStuckSuggestion;
   /** Last stop reason shown for automatic guidance; repeated triggers do not re-announce it. */
   private lastAutomaticStopNotice?: string;
+  private lastGuidanceNotice?: { revision: number; text: string };
 
   public readonly onDidChangeState = this.didChangeStateEmitter.event;
 
@@ -1487,7 +1488,7 @@ export class NavigatorController implements vscode.Disposable {
               kind: "info",
               text: "類似した文脈のため、自動アドバイスを今回は控えました。"
             }
-          });
+          }, true);
           return undefined;
         }
 
@@ -1551,7 +1552,7 @@ export class NavigatorController implements vscode.Disposable {
         kind: "warning",
         text: "NaviCom内の本日の概算トークン数が上限に達したため、自動助言を一時停止しました。設定から上限を変更できます。"
       }
-    });
+    }, true);
   }
 
   private async buildCurrentContextGuidanceOptions(
@@ -1866,7 +1867,7 @@ export class NavigatorController implements vscode.Disposable {
     if (routedProviderId !== settings.providerId && prepared.context.activeFileExcerpt && !prepared.context.selectedText) {
       if (!editorSnapshotBeforeRoute || editorSnapshotBeforeRoute !== this.contextCollector.automaticEditorSnapshot()) {
         if (options.kind === "always") this.requeueStaleAutomaticTrigger(options.automaticTriggerEvent, options.automaticDocumentSnapshot);
-        this.patchGuidanceSession({ statusMessage: { kind: "warning", text: "接続先の切り替え中に編集対象が変わったため、送信を中止しました。" } });
+        this.patchGuidanceSession({ statusMessage: { kind: "warning", text: "接続先の切り替え中に編集対象が変わったため、送信を中止しました。" } }, options.kind === "always");
         return { ok: false };
       }
       const routedContext = this.contextCollector.collectGuidanceContext(routedProviderId);
@@ -1875,7 +1876,7 @@ export class NavigatorController implements vscode.Disposable {
         context: { ...prepared.context, activeFilePath: routedContext.activeFilePath, activeFileExcerpt: routedContext.activeFileExcerpt }
       }, options.userPrompt);
       if (refreshed.context.activeFilePath !== prepared.context.activeFilePath) {
-        this.patchGuidanceSession({ statusMessage: { kind: "warning", text: "編集対象が変わったため、送信を中止しました。" } });
+        this.patchGuidanceSession({ statusMessage: { kind: "warning", text: "編集対象が変わったため、送信を中止しました。" } }, options.kind === "always");
         return { ok: false };
       }
       prepared = refreshed;
@@ -2325,10 +2326,18 @@ export class NavigatorController implements vscode.Disposable {
     await this.conversationCoordinator.persist();
   }
 
-  private patchGuidanceSession(partial: Partial<NavigatorSessionState>): void {
+  /**
+   * 画面側は通知の番号で「新しく起きた通知か」を判断する（文面が同じでも、番号が変われば表示し直す）。
+   * 自動助言を見送った・中止したときに繰り返し出る同じ文面の通知は、番号を変えずに再表示を避ける。
+   */
+  private patchGuidanceSession(partial: Partial<NavigatorSessionState>, automatic = false): void {
+    const { statusMessage } = partial;
+    if (statusMessage && !(automatic && statusMessage.text === this.lastGuidanceNotice?.text)) {
+      this.lastGuidanceNotice = { revision: (this.lastGuidanceNotice?.revision ?? 0) + 1, text: statusMessage.text };
+    }
     this.patchSession({
       ...partial,
-      ...(partial.statusMessage ? { statusMessage: { ...partial.statusMessage, scope: "guidance" as const } } : {})
+      ...(statusMessage ? { statusMessage: { ...statusMessage, scope: "guidance" as const, revision: this.lastGuidanceNotice?.revision } } : {})
     });
   }
 

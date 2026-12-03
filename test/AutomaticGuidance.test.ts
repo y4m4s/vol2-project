@@ -260,6 +260,40 @@ test("automatic reference stops are announced once, while unexpected errors stil
   assert.equal(h.state.requestState, "idle");
 });
 
+test("the same manual stop is numbered as a new notice each time, and unrelated updates keep the number", async t => {
+  let requests = 0;
+  const h = await lifecycleHarness(async () => { requests++; return { ok: true, text: "助言" }; });
+  t.after(h.dispose);
+  Object.assign(h.driver, { feedbackStore: { getTendencySummary: () => undefined }, referenceContext: { revision: 1, catalog: async () => [],
+    protectHistory: (entries: unknown) => entries, resolve: async () => { throw new ReferenceContextError("参照資料を送信できません。"); }, validate: async () => {} } });
+  await h.driver.askForGuidanceWithCurrentContext("質問", "");
+  const first = { ...h.state.statusMessage };
+  assert.match(first.text ?? "", /送信できません/);
+  h.driver.patchSession({ screen: "history" });
+  assert.equal(h.state.statusMessage?.revision, first.revision);
+  await h.driver.askForGuidanceWithCurrentContext("質問", "");
+  assert.equal(h.state.statusMessage?.text, first.text);
+  assert.notEqual(h.state.statusMessage?.revision, first.revision);
+  assert.equal(requests, 0);
+});
+
+test("each automatic result is a new notice, while a repeated automatic skip keeps its number", async t => {
+  const h = await lifecycleHarness(async () => ({ ok: true, outcome: "no_advice", text: "", focus: "none" }) as never);
+  t.after(h.dispose);
+  await h.driver.handleAutomaticGuidance();
+  const first = { ...h.state.statusMessage };
+  assert.match(first.text ?? "", /追加すべき内容はありませんでした/);
+  h.editCode("const x = 2;"); await h.driver.handleAutomaticGuidance();
+  assert.equal(h.state.statusMessage?.text, first.text);
+  assert.notEqual(h.state.statusMessage?.revision, first.revision, "each check reports its own result");
+  await h.driver.handleAutomaticGuidance();
+  const similar = { ...h.state.statusMessage };
+  assert.match(similar.text ?? "", /類似した文脈/);
+  assert.notEqual(similar.revision, first.revision, "a different reason is a new notice");
+  await h.driver.handleAutomaticGuidance();
+  assert.deepEqual(h.state.statusMessage, similar);
+});
+
 test("manual reference selection receives the current question and hand-entered context", async t => {
   const sent: GuidanceRequestInput[] = [];
   const h = await lifecycleHarness(async input => { sent.push(input); return { ok: true, text: "助言" }; });

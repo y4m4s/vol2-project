@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { connectionActivityState, guidanceProgressState } from "../src/shared/uiActivity";
+import { connectionActivityState, guidanceProgressState, statusNoticeSignature } from "../src/shared/uiActivity";
 import type { AiProviderId } from "../src/shared/types";
 
 test("右上の接続アイコンは基本設定ではなく切り替え後の実接続先を示す", () => {
@@ -20,6 +20,12 @@ test("右上の接続アイコンは基本設定ではなく切り替え後の�
   assert.equal(state.providerId, "copilot");
   assert.equal(state.modelLabel, "GPT");
   assert.equal(state.stateLabel, "接続中");
+});
+
+test("同じ文面でも番号が変われば別の通知とみなし、番号が同じなら同じ通知とみなす", () => {
+  const status = { scope: "guidance" as const, kind: "warning" as const, text: "送信を中止しました。", revision: 1 };
+  assert.equal(statusNoticeSignature(status), statusNoticeSignature({ ...status }));
+  assert.notEqual(statusNoticeSignature(status), statusNoticeSignature({ ...status, revision: 2 }));
 });
 
 test("LM Studio の起動停止確認中だけアクティブアイコンが黄色の確認表示になる", () => {

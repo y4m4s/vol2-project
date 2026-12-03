@@ -438,6 +438,8 @@ export interface ConversationStreamListItem {
 export interface NavigatorStatusMessage {
   /** Identifies request notifications without matching their displayed text. */
   scope?: "guidance";
+  /** Identifies one occurrence, so the same text announced again is shown again. */
+  revision?: number;
   kind: "info" | "warning" | "error";
   text: string;
   action?: "openConnectionSettings";

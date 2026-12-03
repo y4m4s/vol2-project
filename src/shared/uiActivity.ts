@@ -1,4 +1,4 @@
-import type { AiProviderId, NavigatorViewModel, RequestState } from "./types";
+import type { AiProviderId, NavigatorStatusMessage, NavigatorViewModel, RequestState } from "./types";
 
 type ConnectionActivityInput = Pick<NavigatorViewModel,
   "providerId" | "connectionState" | "requestState" | "modelLabel" |
@@ -36,6 +36,11 @@ export function connectionActivityState(viewModel: ConnectionActivityInput): {
     isAvailable,
     isChecking
   };
+}
+
+/** 通知1回分の識別子。×で閉じた通知かどうかの判断に使い、同じ文面でも番号が変われば別の通知とみなす。 */
+export function statusNoticeSignature(status: NavigatorStatusMessage): string {
+  return [status.revision ?? "", status.kind, status.text, status.action ?? ""].join("\n");
 }
 
 // 相談画面は会話領域そのものに進行状況を描くので、同じ内容をフロートで重ねない。

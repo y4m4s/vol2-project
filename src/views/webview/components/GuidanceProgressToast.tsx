@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { guidanceProgressState } from "../../../shared/uiActivity";
+import { guidanceProgressState, statusNoticeSignature } from "../../../shared/uiActivity";
 import { useApp } from "../state/AppContext";
 import { FloatingToast } from "./FloatingToast";
 
@@ -11,8 +11,8 @@ export function GuidanceProgressToast({ placement = "floating" }: {
   if (!viewModel) return null;
   const hasComposer = ["main", "conversation", "advice_detail"].includes(viewModel.screen);
   const progress = guidanceProgressState(viewModel.requestState, viewModel.screen);
-  const status = viewModel.requestState === "idle" && viewModel.statusMessage?.scope === "guidance"
-    ? viewModel.statusMessage : undefined;
+  const guidanceStatus = viewModel.statusMessage?.scope === "guidance" ? viewModel.statusMessage : undefined;
+  const status = viewModel.requestState === "idle" ? guidanceStatus : undefined;
   if (placement === "composer") {
     return <FloatingToast open={Boolean(progress)} placement="anchored" icon="auto_awesome"
       title={progress?.title} message={progress?.message ?? ""} persist progress="running" />;
@@ -28,7 +28,7 @@ export function GuidanceProgressToast({ placement = "floating" }: {
       if (busy) setCompletionDismissed(false);
     }
   }, [busy]);
-  const statusSignature = status ? `${status.kind}\n${status.text}\n${status.action ?? ""}` : undefined;
+  const statusSignature = status ? statusNoticeSignature(status) : undefined;
   const dismissedStatusRef = useRef<string | undefined>(undefined);
   const [, forceRender] = useState(0);
   return (
@@ -47,6 +47,7 @@ export function GuidanceProgressToast({ placement = "floating" }: {
     <FloatingToast
       open={Boolean(status) && dismissedStatusRef.current !== statusSignature}
       kind={status?.kind}
+      occurrence={guidanceStatus?.revision}
       message={status?.text ?? ""}
       durationMs={status?.kind === "error" || status?.action ? 10_000 : undefined}
       actionLabel={status?.action === "openConnectionSettings" ? "接続設定を開く" : undefined}

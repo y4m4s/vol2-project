@@ -18,6 +18,8 @@ interface FloatingToastProps {
   placement?: "floating" | "anchored" | "corner";
   open: boolean;
   message: string;
+  /** Changes when the same message is announced again, so a finished toast is shown again. */
+  occurrence?: number;
   kind?: FloatingToastKind;
   title?: string;
   icon?: FloatingToastIcon;
@@ -37,6 +39,7 @@ export function FloatingToast({
   placement = "floating",
   open,
   message,
+  occurrence,
   kind = "info",
   title,
   icon,
@@ -54,8 +57,8 @@ export function FloatingToast({
   const dismissTimerRef = useRef<number | undefined>(undefined);
 
   const signature = useMemo(
-    () => [kind, icon ?? providerIconId ?? "", title ?? "", message, progress ?? "", actionLabel ?? "", persist ? "persist" : "auto"].join("\n"),
-    [actionLabel, icon, kind, message, persist, progress, providerIconId, title]
+    () => [kind, icon ?? providerIconId ?? "", title ?? "", message, progress ?? "", actionLabel ?? "", persist ? "persist" : "auto", occurrence ?? ""].join("\n"),
+    [actionLabel, icon, kind, message, occurrence, persist, progress, providerIconId, title]
   );
 
   useEffect(() => {
@@ -68,7 +71,8 @@ export function FloatingToast({
     }
 
     if (!open || !message) {
-      dismissedSignatureRef.current = undefined;
+      // A numbered notice stays finished while it is closed temporarily, so it does not replay when reopened.
+      if (occurrence === undefined) dismissedSignatureRef.current = undefined;
       setPhase((current) => (current === "hidden" ? "hidden" : "leaving"));
       hideTimer = window.setTimeout(() => setPhase("hidden"), FADE_DURATION_MS);
       return () => {
@@ -101,7 +105,7 @@ export function FloatingToast({
         window.clearTimeout(hideTimer);
       }
     };
-  }, [durationMs, message, open, persist, signature]);
+  }, [durationMs, message, occurrence, open, persist, signature]);
 
   useEffect(() => {
     return () => {
