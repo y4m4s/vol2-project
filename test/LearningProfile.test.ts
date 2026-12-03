@@ -116,6 +116,23 @@ test("明示的な比較のときだけ、言語ごとに1つの短いコード�
   assert.doesNotMatch(buildGuidancePrompt({ kind: "always", context, learnerBackground: { ...background, source: "inline" } }), two);
 });
 
+test("/compare はコードの書き方を主題にし、診断を補足にとどめる指示にする", () => {
+  const diagnosticsSummary = [{ severity: "Hint" as const, message: "変数はアクセスされていません", source: "Pylance", line: 21 }];
+  for (const assistanceDepth of ["low", "high"] as const) {
+    const input = { kind: "manual" as const, assistanceDepth, context: { ...context, diagnosticsSummary }, learnerBackground: { ...background, source: "auto" as const } };
+    const prompt = buildGuidancePrompt({ ...input, slashCommand: "compare" });
+    // 質問や言語差の説明に使えるように、診断そのものは送り続ける。
+    assert.match(prompt, /変数はアクセスされていません/);
+    assert.match(prompt, /Topic: follow the user's question, or the concept given in the learner background/);
+    assert.match(prompt, /choose one or two constructs that actually appear in the code/);
+    assert.match(prompt, /Do not present something that holds in both languages as a difference/);
+    assert.match(prompt, /Diagnostics are supporting evidence, not the topic/);
+    assert.match(prompt, /do not suggest how to fix diagnostics/);
+    // 診断を手がかりにする他のコマンドには影響しない。
+    assert.doesNotMatch(buildGuidancePrompt({ ...input, learnerBackground: undefined, slashCommand: "hint" }), /Diagnostics are supporting evidence/);
+  }
+});
+
 test("入力予算に収まらない背景は途中で切らずに丸ごと省く", () => {
   const input = { kind: "manual" as const, context, userPrompt: "?" };
   // 背景なしのプロンプトがちょうど収まる予算にすると、任意情報の背景は入らない。
