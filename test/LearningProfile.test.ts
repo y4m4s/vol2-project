@@ -126,6 +126,9 @@ test("/compare はコードの書き方を主題にし、診断を補足にと�
     assert.match(prompt, /Topic: follow the user's question, or the concept given in the learner background/);
     assert.match(prompt, /choose one or two constructs that actually appear in the code/);
     assert.match(prompt, /Do not present something that holds in both languages as a difference/);
+    assert.match(prompt, /only when one applies, \(3\) a habit from the known language/);
+    assert.match(prompt, /would behave differently; if it would behave the same, omit \(3\)/);
+    assert.doesNotMatch(prompt, /what to watch for in the language being learned/);
     assert.match(prompt, /Diagnostics are supporting evidence, not the topic/);
     assert.match(prompt, /do not suggest how to fix diagnostics/);
     // 診断を手がかりにする他のコマンドには影響しない。

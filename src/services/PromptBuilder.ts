@@ -19,7 +19,7 @@ import { isExplicitComparison } from "./GuidanceResponsePolicy";
 import type { LearnerBackground } from "./ComparisonPolicy";
 import { PROFICIENCY_LABELS } from "../shared/learningProfile";
 
-export const GUIDANCE_POLICY_REVISION = "2026-12-03-comparison-topic-v8";
+export const GUIDANCE_POLICY_REVISION = "2026-12-03-comparison-habit-v10";
 
 /**
  * 助言リクエストのプロンプト組み立てを担う純粋ロジック。
