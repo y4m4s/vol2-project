@@ -45,8 +45,49 @@ test("legacy knowledge adopts provenance from its saved source answer", async t 
   assert.equal(store.findReusable(context).length, 0);
 });
 
+test("knowledge records the send permission of the references it came from", async t => {
+  const { store } = await setup(t);
+  const create = (input: object) => store.create({ title: "TypeScript", summary: "lesson", body: "body", ...input });
+  const plain = await create({}), permitted = await create({ referenceSourceIds: ["source"] }), restricted = await create({ referenceSourceIds: ["source"], referenceLocalOnly: true });
+  assert.equal(store.get(plain.id)?.referenceAccess, undefined);
+  assert.equal(store.get(permitted.id)?.referenceAccess, "permitted");
+  assert.equal(store.get(permitted.id)?.localOnly, false);
+  assert.equal(store.get(restricted.id)?.referenceAccess, "localOnly");
+  assert.equal(store.get(restricted.id)?.localOnly, true);
+});
+
+test("older knowledge gains a permission only when its conversation proves one", async t => {
+  const { store, db } = await setup(t);
+  const record = await store.create({ title: "TypeScript", summary: "lesson", body: "body", sourceAdviceId: "answer", referenceSourceIds: ["source"] });
+  db.run("UPDATE knowledge SET reference_access = NULL WHERE id = ?", [record.id]);
+  (store as unknown as { invalidateCache(): void }).invalidateCache();
+  assert.equal(store.get(record.id)?.referenceAccess, "unknown");
+  await store.backfillReferenceSources(() => ({ ids: ["source"], access: "unknown" }));
+  assert.equal(store.get(record.id)?.referenceAccess, "unknown");
+  await store.backfillReferenceSources(() => ({ ids: ["source"], access: "localOnly" }));
+  assert.equal(store.get(record.id)?.referenceAccess, "localOnly");
+  await store.backfillReferenceSources(() => ({ ids: ["source"], access: "permitted" }));
+  assert.equal(store.get(record.id)?.referenceAccess, "localOnly", "a recorded permission is never widened");
+});
+
+test("revoked sources are stored with the knowledge and unreadable while the database is closed", async t => {
+  const { store, db } = await setup(t);
+  assert.equal(store.isReferenceSourceRevoked("source"), false);
+  await store.setReferenceSourceRevoked("source", true);
+  assert.equal(store.isReferenceSourceRevoked("source"), true);
+  const reopened = new KnowledgeStore({} as never);
+  assert.equal(reopened.isReferenceSourceRevoked("source"), undefined);
+  Object.assign(reopened, { db });
+  assert.equal(reopened.isReferenceSourceRevoked("source"), true);
+  await store.setReferenceSourceRevoked("source", false);
+  assert.equal(store.isReferenceSourceRevoked("source"), false);
+});
+
 test("malformed provenance is never treated as unrestricted legacy knowledge", async t => {
   const { store, db } = await setup(t);
+  const permitted = await store.create({ title: "TypeScript", summary: "lesson", body: "body", referenceSourceIds: ["source"] });
+  db.run("UPDATE knowledge SET reference_sources_json = ? WHERE id = ?", ["{broken", permitted.id]);
+  assert.equal(store.get(permitted.id)?.referenceAccess, "unknown", "a permission cannot outlive unreadable provenance");
   const record = await store.create({ title: "TypeScript", summary: "lesson", body: "body" });
   db.run("UPDATE knowledge SET reference_sources_json = ? WHERE id = ?", ["{broken", record.id]);
   assert.ok(store.get(record.id)?.referenceSourceIds?.length);

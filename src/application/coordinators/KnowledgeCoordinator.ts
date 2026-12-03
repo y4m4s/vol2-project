@@ -1,8 +1,8 @@
-import { assertConversationDestination, conversationDestination, isLocalOnlyConversationEntry } from "../../shared/conversationTransmission";
+import { assertConversationDestination, conversationDestination, hasLocalOnlyReference, isLocalOnlyConversationEntry } from "../../shared/conversationTransmission";
 import { AdviceService } from "../../services/AdviceService";
 import { ConnectionService } from "../../services/ConnectionService";
 import { ConversationStore } from "../../services/ConversationStore";
-import { KnowledgeStore } from "../../services/KnowledgeStore";
+import { KnowledgeStore, type KnowledgeRecord } from "../../services/KnowledgeStore";
 import {
   ConversationEntry,
   GuidanceContext,
@@ -16,6 +16,8 @@ export interface KnowledgeCoordinatorHost {
   patchSession(partial: Partial<NavigatorSessionState>): void;
   getCurrentModelLabel(): string | undefined;
   getGuidanceContext(entryId: string): GuidanceContext | undefined;
+  /** 添付資料の送信許可による利用範囲の制限 */
+  getReferenceRestriction?(record: KnowledgeRecord): KnowledgeDetailViewData["referenceRestriction"];
 }
 
 export class KnowledgeCoordinator {
@@ -49,6 +51,7 @@ export class KnowledgeCoordinator {
       : undefined;
     return {
       localOnly: selected.localOnly,
+      referenceRestriction: this.host.getReferenceRestriction?.(selected),
       id: selected.id,
       title: selected.title,
       summary: selected.summary,
@@ -106,10 +109,6 @@ export class KnowledgeCoordinator {
       return;
     }
 
-    if (state.conversationHistory.some(entry => entry.requestPlan?.referenceLocalOnly)) {
-      this.host.patchSession({ statusMessage: { kind: "warning", text: "ローカル限定の参照資料を含む会話は、共通ナレッジへ保存できません。" } });
-      return;
-    }
     if (!source) {
       this.host.patchSession({ statusMessage: { kind: "warning", text: "保存できるアドバイスがまだありません。" } });
       return;
@@ -120,7 +119,9 @@ export class KnowledgeCoordinator {
       this.host.patchSession({ statusMessage: { kind: "warning", text: "除外された会話を含むため、ナレッジ化を中止しました。" } });
       return;
     }
-    try { assertConversationDestination(conversation, conversationDestination(this.connectionService.getConnectedModel())); }
+    // ローカル限定の参照資料は、直近のメッセージに含まれなくても、後の回答へ引き継がれている。
+    const localReferences = state.conversationHistory.filter(entry => entry.transmissionClass !== "excluded" && hasLocalOnlyReference(entry));
+    try { assertConversationDestination([...conversation, ...localReferences], conversationDestination(this.connectionService.getConnectedModel())); }
     catch (error) {
       this.host.patchSession({ statusMessage: { kind: "warning", text: (error as Error).message } });
       return;
@@ -153,6 +154,7 @@ export class KnowledgeCoordinator {
         body: draftResult.draft.body,
         sourceAdviceId: source.id,
         localOnly: conversation.some(isLocalOnlyConversationEntry),
+        referenceLocalOnly: localReferences.length > 0,
         referenceSourceIds: [...new Set(state.conversationHistory.flatMap(entry =>
           entry.requestPlan?.referenceSourceIds ?? entry.requestPlan?.referenceDocuments?.map(doc => doc.sourceId) ?? []))],
         providerId: model?.providerId,

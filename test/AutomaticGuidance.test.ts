@@ -98,7 +98,7 @@ test("reused knowledge carries its reference IDs into subsequent answer provenan
   let allowed = true;
   const knowledge = { id: "knowledge", referenceSourceIds: ["source"], title: "TypeScript", summary: "lesson", body: "lesson", status: "active", createdAt: "", updatedAt: "" };
   Object.assign(h.driver, { knowledgeStore: { findReusable: (_context: unknown, _limit: number, filter: (item: typeof knowledge) => boolean) => [knowledge].filter(filter) },
-    referenceContext: { revision: 1, canReuseReferenceSources: () => allowed, protectHistory: (entries: unknown) => entries,
+    referenceContext: { revision: 1, canReuseReferenceSources: () => allowed, hasRestrictedSource: () => false, protectHistory: (entries: unknown) => entries,
       resolve: async () => [], validate: async () => {} } });
   await h.driver.handleAutomaticGuidance();
   assert.equal(sent[0].knowledgeItems?.length, 1);
@@ -106,6 +106,48 @@ test("reused knowledge carries its reference IDs into subsequent answer provenan
   allowed = false;
   h.editCode("changed"); await h.driver.handleAutomaticGuidance();
   assert.deepEqual(sent[1].knowledgeItems, []);
+});
+
+test("knowledge from permitted references is reused in any conversation until the permission is revoked", async t => {
+  const sent: GuidanceRequestInput[] = [];
+  const h = await lifecycleHarness(async input => { sent.push(input); return { ok: true, text: "助言", focus: "review" }; });
+  t.after(h.dispose);
+  let revoked = false;
+  const permitted = { id: "permitted", referenceSourceIds: ["source"], referenceAccess: "permitted", title: "TypeScript", summary: "lesson", body: "lesson", status: "active", createdAt: "", updatedAt: "" };
+  const items = [permitted, { ...permitted, id: "private", localOnly: true, referenceAccess: "localOnly" }, { ...permitted, id: "legacy", referenceAccess: "unknown" }];
+  Object.assign(h.driver, { knowledgeStore: { findReusable: (_context: unknown, _limit: number, filter: (item: typeof permitted) => boolean) => items.filter(filter) },
+    // 元の添付が付いていない会話
+    referenceContext: { revision: 1, canReuseReferenceSources: () => false, hasRestrictedSource: () => revoked, protectHistory: (entries: unknown) => entries,
+      resolve: async () => [], validate: async () => {} } });
+  const reused = () => sent.at(-1)!.knowledgeItems?.map(item => item.id);
+  const last = () => h.store.get(h.state.activeConversationStreamId!)?.entries.at(-1);
+  await h.driver.handleAutomaticGuidance();
+  assert.deepEqual(reused(), ["permitted"]);
+  assert.equal(last()?.transmissionClass, "cloudAllowed");
+  assert.deepEqual(last()?.requestPlan?.referenceSourceIds, ["source"]);
+  revoked = true; h.editCode("revoked"); await h.driver.handleAutomaticGuidance();
+  assert.deepEqual(reused(), []);
+});
+
+test("knowledge limited to this PC is reused only there, and keeps the answer local", async t => {
+  const sent: GuidanceRequestInput[] = [];
+  const h = await lifecycleHarness(async input => { sent.push(input); return { ok: true, text: "助言", focus: "review" }; });
+  t.after(h.dispose);
+  const items = [{ id: "private", localOnly: true, referenceSourceIds: ["source"], referenceAccess: "localOnly", title: "TypeScript", summary: "lesson", body: "lesson", status: "active", createdAt: "", updatedAt: "" }];
+  Object.assign(h.driver, { knowledgeStore: { findReusable: (_context: unknown, _limit: number, filter: (item: typeof items[0]) => boolean) => items.filter(filter) },
+    referenceContext: { revision: 1, canReuseReferenceSources: () => false, hasRestrictedSource: () => false, protectHistory: (entries: unknown) => entries,
+      resolve: async () => [], validate: async () => {} } });
+  const connect = (endpoint: string) => Object.assign((h.driver as unknown as { connectionService: Record<string, unknown> }).connectionService,
+    { getProviderId: () => "ollama", getConnectedModel: () => ({ providerId: "ollama", modelId: "qwen", endpoint }) });
+  connect("http://192.168.0.10:11434");
+  await h.driver.handleAutomaticGuidance();
+  assert.deepEqual(sent[0].knowledgeItems, [], "a LAN server is not this PC");
+  connect("http://127.0.0.1:11434"); h.editCode("local");
+  await h.driver.handleAutomaticGuidance();
+  assert.equal(sent[1].knowledgeItems?.length, 1);
+  const entry = h.store.get(h.state.activeConversationStreamId!)?.entries.at(-1);
+  assert.equal(entry?.requestPlan?.referenceLocalOnly, true);
+  assert.equal(entry?.transmissionClass, "localOnly");
 });
 
 test("a reference picker holds the operation gate until its changes finish", async t => {
@@ -427,7 +469,7 @@ async function lifecycleHarness(respond: (input: GuidanceRequestInput) => Promis
     getContextSources: () => attachments,
     activateContextSources: sources => { attachments = [...sources]; }
   });
-  Object.assign(driver, { conversationCoordinator: coordinator });
+  Object.assign(driver, { conversationCoordinator: coordinator, conversationStore: store });
   const internals = driver as unknown as { connectionService: ConstructorParameters<typeof ProviderRoutingCoordinator>[0]; usageMeter: ConstructorParameters<typeof ProviderRoutingCoordinator>[1] };
   Object.assign(driver, {
     providerRoutingCoordinator: new ProviderRoutingCoordinator(internals.connectionService, internals.usageMeter),

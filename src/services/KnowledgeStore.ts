@@ -36,9 +36,17 @@ const initSqlJs = require("sql.js") as (config?: {
 const MAX_KNOWLEDGE_MODEL_FIELD_LENGTH = 500;
 const MAX_SOURCE_ADVICE_ID_LENGTH = 200;
 
+/**
+ * 添付資料を使った会話から作ったナレッジの送信許可（作成した時点）。
+ * - permitted: すべて外部送信を許可済み / localOnly: ローカル限定の資料を含む（このPC上のローカルLLMだけで使う）
+ * - unknown: 許可の記録がない旧データ
+ */
+export type ReferenceAccess = "permitted" | "localOnly" | "unknown";
+
 export interface KnowledgeRecord {
   localOnly?: boolean;
   referenceSourceIds?: string[];
+  referenceAccess?: ReferenceAccess;
   id: string;
   title: string;
   summary: string;
@@ -54,6 +62,8 @@ export interface KnowledgeRecord {
 
 export interface KnowledgeCreateInput {
   localOnly?: boolean;
+  /** ローカル限定の参照資料を含む会話から作る */
+  referenceLocalOnly?: boolean;
   referenceSourceIds?: string[];
   title: string;
   summary: string;
@@ -81,6 +91,7 @@ export class KnowledgeStore implements vscode.Disposable {
   private readonly mutationQueue = new SerialTaskQueue();
   // 全件取得は ViewModel を組み直すたびに走る。書き込みまで結果を使い回す。
   private cachedRecords?: KnowledgeRecord[];
+  private cachedRevocations?: Set<string>;
 
   public constructor(private readonly storageUri: vscode.Uri) {}
 
@@ -149,8 +160,9 @@ export class KnowledgeStore implements vscode.Disposable {
       const now = new Date().toISOString();
       const record: KnowledgeRecord = {
         // 下書きを作ったモデルも、会話の送信区分と同じ判定でローカルLLMかを決める（Ollamaのクラウドモデルは含めない）。
-        localOnly: input.localOnly === true || Boolean(input.providerId && conversationDestination({ providerId: input.providerId, modelId: input.modelId ?? "" }).local),
+        localOnly: input.localOnly === true || input.referenceLocalOnly === true || Boolean(input.providerId && conversationDestination({ providerId: input.providerId, modelId: input.modelId ?? "" }).local),
         referenceSourceIds: this.normalizeReferenceSources(input.referenceSourceIds ?? []),
+        referenceAccess: input.referenceLocalOnly ? "localOnly" : input.referenceSourceIds?.length ? "permitted" : undefined,
         id: this.createId(),
         title: this.normalizeTitle(input.title),
         summary: this.normalizeSummary(input.summary, input.body),
@@ -166,9 +178,9 @@ export class KnowledgeStore implements vscode.Disposable {
 
       this.getDb().run(
         `INSERT INTO knowledge
-        (id, title, summary, body, status, source_advice_id, provider_id, model_id, model_label, created_at, updated_at, search_text, reference_sources_json, local_only)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [...this.toSqlParams(record), this.toSearchText(record), JSON.stringify(record.referenceSourceIds), record.localOnly ? 1 : 0]
+        (id, title, summary, body, status, source_advice_id, provider_id, model_id, model_label, created_at, updated_at, search_text, reference_sources_json, local_only, reference_access)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [...this.toSqlParams(record), this.toSearchText(record), JSON.stringify(record.referenceSourceIds), record.localOnly ? 1 : 0, record.referenceAccess ?? null]
       );
       this.invalidateCache();
       await this.persist();
@@ -260,15 +272,43 @@ export class KnowledgeStore implements vscode.Disposable {
       .map((item) => item.record);
   }
 
-  /** Adopt provenance from older saved answers before they can be reused without a policy. */
-  public async backfillReferenceSources(resolve: (adviceId: string) => readonly string[]): Promise<void> {
+  /** 許可を取り消した添付か。データベースを読めない間は判断できないため undefined。 */
+  public isReferenceSourceRevoked(sourceId: string): boolean | undefined {
+    if (!this.db) return undefined;
+    if (!this.cachedRevocations) {
+      const stmt = this.db.prepare("SELECT source_id FROM revoked_reference_sources");
+      const ids = new Set<string>();
+      try { while (stmt.step()) ids.add(String(stmt.getAsObject().source_id)); }
+      finally { stmt.free(); }
+      this.cachedRevocations = ids;
+    }
+    return this.cachedRevocations.has(sourceId);
+  }
+
+  public async setReferenceSourceRevoked(sourceId: string, revoked: boolean): Promise<void> {
+    const [id] = this.normalizeReferenceSources([sourceId]);
+    await this.mutate(async () => {
+      if (this.isReferenceSourceRevoked(id) === revoked) return;
+      this.getDb().run(revoked ? "INSERT OR IGNORE INTO revoked_reference_sources (source_id) VALUES (?)"
+        : "DELETE FROM revoked_reference_sources WHERE source_id = ?", [id]);
+      this.invalidateCache();
+      await this.persist();
+    });
+  }
+
+  /** Adopt provenance (and, when it can be proven, the send permission) from older saved answers. */
+  public async backfillReferenceSources(resolve: (adviceId: string) => readonly string[] | { ids: readonly string[]; access: ReferenceAccess }): Promise<void> {
     await this.mutate(async () => {
       let changed = false;
       for (const record of this.selectAllRecords()) {
-        if (record.referenceSourceIds?.length || !record.sourceAdviceId) continue;
-        const ids = this.normalizeReferenceSources([...resolve(record.sourceAdviceId)]);
-        if (!ids.length) continue;
-        this.getDb().run("UPDATE knowledge SET reference_sources_json = ? WHERE id = ?", [JSON.stringify(ids), record.id]);
+        const adopted = Boolean(record.referenceSourceIds?.length);
+        if (!record.sourceAdviceId || (adopted && record.referenceAccess !== "unknown")) continue;
+        const resolved = resolve(record.sourceAdviceId);
+        const { ids: rawIds, access } = "access" in resolved ? resolved : { ids: resolved, access: "unknown" as const };
+        const ids = adopted ? record.referenceSourceIds! : this.normalizeReferenceSources([...rawIds]);
+        if (!ids.length || (adopted && access === "unknown")) continue;
+        this.getDb().run("UPDATE knowledge SET reference_sources_json = ?, reference_access = ? WHERE id = ?",
+          [JSON.stringify(ids), access === "unknown" ? null : access, record.id]);
         changed = true;
       }
       if (changed) { this.invalidateCache(); await this.persist(); }
@@ -312,6 +352,8 @@ export class KnowledgeStore implements vscode.Disposable {
     this.ensureColumn("knowledge", "search_text", "TEXT");
     this.ensureColumn("knowledge", "reference_sources_json", "TEXT");
     this.ensureColumn("knowledge", "local_only", "INTEGER");
+    this.ensureColumn("knowledge", "reference_access", "TEXT");
+    this.getDb().run("CREATE TABLE IF NOT EXISTS revoked_reference_sources (source_id TEXT PRIMARY KEY)");
     this.backfillSearchText();
   }
 
@@ -323,6 +365,7 @@ export class KnowledgeStore implements vscode.Disposable {
 
   private invalidateCache(): void {
     this.cachedRecords = undefined;
+    this.cachedRevocations = undefined;
   }
 
   private selectRecords(sql: string, params: SqlValue[]): KnowledgeRecord[] {
@@ -342,12 +385,15 @@ export class KnowledgeStore implements vscode.Disposable {
   }
 
   private fromRow(row: Record<string, unknown>): KnowledgeRecord {
+    let provenanceReadable = true;
     let referenceSourceIds: string[] = [];
     try {
       if (row.reference_sources_json != null) referenceSourceIds = this.normalizeReferenceSources(JSON.parse(String(row.reference_sources_json)));
-    } catch { referenceSourceIds = ["invalid-reference-provenance"]; }
+    } catch { referenceSourceIds = ["invalid-reference-provenance"]; provenanceReadable = false; }
     return {
       referenceSourceIds,
+      referenceAccess: row.reference_access === "localOnly" || (provenanceReadable && row.reference_access === "permitted") ? row.reference_access
+        : referenceSourceIds.length ? "unknown" : undefined,
       localOnly: row.local_only === 1 || (row.local_only == null && (row.provider_id === "ollama" || row.provider_id === "lmStudio")),
       id: String(row.id),
       title: this.normalizeTitle(String(row.title)),
@@ -451,6 +497,8 @@ export class KnowledgeStore implements vscode.Disposable {
         this.db = await openDatabaseWithBackup(this.dbUri, Database);
         current.close();
         this.invalidateCache();
+        // 起動時に排他を取れず移行を保存できなかった場合も、列・表がそろった状態で変更する。
+        this.migrate();
       }
       const db = this.getDb(), previous = db.export();
       try { return await task(); }

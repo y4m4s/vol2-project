@@ -18,7 +18,7 @@ import { AdviceScheduler, type AutoAdviceTriggerEvent } from "../services/Advice
 import type { AutomaticGuidanceObservation, AutomaticGuidanceFocus } from "../shared/types";
 import { ConversationStore } from "../services/ConversationStore";
 import { ConnectionService } from "../services/ConnectionService";
-import { KnowledgeStore, type KnowledgeRecord } from "../services/KnowledgeStore";
+import { KnowledgeStore, type KnowledgeRecord, type ReferenceAccess } from "../services/KnowledgeStore";
 import { FeedbackStore, type FeedbackTendencyScope } from "../services/FeedbackStore";
 import { RequestPlanner, PreparedGuidanceRequest } from "../services/RequestPlanner";
 import { SettingsService } from "../services/SettingsService";
@@ -373,7 +373,8 @@ export class NavigatorController implements vscode.Disposable {
         getState: () => { const state = this.sessionStore.getState(); return { ...state, conversationHistory: this.protectReferenceHistory(state.conversationHistory) }; },
         patchSession: (partial) => this.patchSession(partial),
         getCurrentModelLabel: () => this.connectionSettingsCoordinator.getCurrentModelLabel(),
-        getGuidanceContext: (entryId) => this.conversationCoordinator.getGuidanceContext(entryId)
+        getGuidanceContext: (entryId) => this.conversationCoordinator.getGuidanceContext(entryId),
+        getReferenceRestriction: record => this.getKnowledgeRestriction(record)
       }
     );
 
@@ -412,7 +413,8 @@ export class NavigatorController implements vscode.Disposable {
       await this.knowledgeStore.backfillReferenceSources(adviceId => {
         const stream = this.conversationStore.findStreamByEntryId(adviceId);
         const entry = stream ? this.conversationStore.get(stream.id)?.entries.find(entry => entry.id === adviceId) : undefined;
-        return entry?.requestPlan?.referenceSourceIds ?? entry?.requestPlan?.referenceDocuments?.map(doc => doc.sourceId) ?? [];
+        return { ids: entry?.requestPlan?.referenceSourceIds ?? entry?.requestPlan?.referenceDocuments?.map(doc => doc.sourceId) ?? [],
+          access: stream ? this.resolveStreamReferenceAccess(stream.id) : "unknown" };
       }).then(() => { this.knowledgeBackfillPending = false; },
         error => this.writeDiagnostic({ event: "knowledge_backfill_failed", errorName: error instanceof Error ? error.name : "unknown" }));
     }
@@ -1911,7 +1913,7 @@ export class NavigatorController implements vscode.Disposable {
       tokenSource.dispose();
       return { ok: false };
     }
-    const referenceLocalOnly = historyLocalOnly || catalogLocalOnly || Boolean(prepared.context.referenceDocuments?.some(doc => doc.localOnly));
+    let referenceLocalOnly = historyLocalOnly || catalogLocalOnly || Boolean(prepared.context.referenceDocuments?.some(doc => doc.localOnly));
     prepared.requestPlan.referenceLocalOnly = referenceLocalOnly;
     prepared.requestPlan.referenceSourceIds = [...new Set([
       ...history.flatMap(entry => entry.requestPlan?.referenceSourceIds ?? entry.requestPlan?.referenceDocuments?.map(doc => doc.sourceId) ?? []),
@@ -1941,6 +1943,9 @@ export class NavigatorController implements vscode.Disposable {
       throw new ReferenceContextError("参照先の送信許可が変更されたため、外部送信を中止しました。");
     }
     const knowledgeItems = this.findReusableKnowledge(prepared.context);
+    // 利用範囲をこのPC上に限ったナレッジを使った回答も、同じ範囲に限る。
+    referenceLocalOnly ||= knowledgeItems.some(item => this.getKnowledgeRestriction(item) !== undefined);
+    prepared.requestPlan.referenceLocalOnly = referenceLocalOnly;
     prepared.requestPlan.referenceSourceIds = [...new Set([
       ...(prepared.requestPlan.referenceSourceIds ?? []), ...knowledgeItems.flatMap(item => item.referenceSourceIds ?? [])
     ])];
@@ -2479,7 +2484,29 @@ export class NavigatorController implements vscode.Disposable {
   }
 
   private protectReferenceHistory(entries: ConversationEntry[]): ConversationEntry[] {
-    return this.referenceContext?.protectHistory(entries) ?? [...entries];
+    const context = this.referenceContext;
+    if (!context) return [...entries];
+    // ホームの下書きなど、会話と違う添付を表示している間も、会話自身の送信許可で判定する。
+    const streamId = this.sessionStore.getState().activeConversationStreamId;
+    return context.protectHistory(entries, streamId && context.conversationId !== streamId
+      ? this.conversationStore.getContextSources(streamId) : undefined);
+  }
+
+  /** 旧ナレッジの元の会話で、添付の送信許可を確認できるか。添付が外されていて取り消しの有無が分からない場合は unknown。 */
+  private resolveStreamReferenceAccess(streamId: string): ReferenceAccess {
+    const plans = (this.conversationStore.get(streamId)?.entries ?? []).flatMap(entry => entry.requestPlan ?? []);
+    if (plans.some(plan => plan.referenceLocalOnly)) return "localOnly";
+    const sources = this.conversationStore.getContextSources(streamId);
+    const ids = plans.flatMap(plan => plan.referenceSourceIds ?? plan.referenceDocuments?.map(doc => doc.sourceId) ?? []);
+    return ids.length && ids.every(id => sources.some(source => source.id === id && !source.localOnly)) ? "permitted" : "unknown";
+  }
+
+  /** 添付資料の送信許可による、ナレッジの利用範囲の制限。 */
+  private getKnowledgeRestriction(record: KnowledgeRecord): "verifiedLocal" | "unknown" | undefined {
+    const ids = record.referenceSourceIds ?? [];
+    if (record.referenceAccess === "localOnly" || (ids.length && this.referenceContext?.hasRestrictedSource(ids))) return "verifiedLocal";
+    if (!ids.length || record.referenceAccess === "permitted") return undefined;
+    return this.referenceContext?.canReuseReferenceSources(ids) ? undefined : "unknown";
   }
 
   private currentFeedbackTendency(scope: FeedbackTendencyScope) {
@@ -2492,7 +2519,7 @@ export class NavigatorController implements vscode.Disposable {
     return this.knowledgeStore.findReusable(context, 3, record =>
       !(this.knowledgeBackfillPending && record.sourceAdviceId && !record.referenceSourceIds?.length) &&
       (!record.localOnly || conversationDestination(this.connectionService.getConnectedModel()).local) &&
-      (!record.referenceSourceIds?.length || Boolean(this.referenceContext?.canReuseReferenceSources(record.referenceSourceIds))));
+      (this.getKnowledgeRestriction(record) === undefined || this.isConnectedModelVerifiedLocal()));
   }
 
   private clearSelectionAfterContextCapture(kind: GuidanceKind, context: GuidanceContext): void {

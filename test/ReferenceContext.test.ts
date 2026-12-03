@@ -498,14 +498,28 @@ test("editing a combined workspace/global registry never drops sources beyond th
   assert.equal((global.data.get("aiPairNavigator.referenceSources.v1") as ContextSource[]).length, 12);
 });
 
-test("reference-local-only answers cannot enter global reusable knowledge", async () => {
-  const state = { requestState: "idle", conversationHistory: [{ requestPlan: { referenceLocalOnly: true } }] } as unknown as NavigatorSessionState;
-  let modelCalls = 0;
-  const coordinator = new KnowledgeCoordinator({} as never, {} as never, {} as never, { createKnowledgeDraft: async () => { modelCalls++; } } as never, {
-    getState: () => state, patchSession: patch => Object.assign(state, patch), getCurrentModelLabel: () => "local", getGuidanceContext: () => undefined
-  });
+test("reference-local-only conversations become local-only knowledge, drafted only on this PC", async () => {
+  const answer = (id: string, referenceLocalOnly: boolean, sourceId: string) => ({ id, role: "assistant", text: "回答", createdAt: "2026-12-03", kind: "manual", transmissionClass: referenceLocalOnly ? "localOnly" : "cloudAllowed",
+    requestPlan: { kind: "manual", referenceLocalOnly, referenceSourceIds: [sourceId] } });
+  // ローカル限定の資料を使った回答が、下書きに使う直近のメッセージから外れている会話
+  const state = { requestState: "idle", screenHistory: [], conversationHistory: [answer("private", true, "secret"),
+    ...Array.from({ length: 30 }, (_, i) => answer(`later-${i}`, false, "shared"))] } as unknown as NavigatorSessionState;
+  let model: { providerId: string; modelId: string; endpoint?: string } = { providerId: "copilot", modelId: "cloud" }, modelCalls = 0;
+  const created: { referenceLocalOnly?: boolean; referenceSourceIds?: string[] }[] = [];
+  const coordinator = new KnowledgeCoordinator({ getBySourceAdviceId: () => undefined, create: async (input: typeof created[0]) => { created.push(input); return { id: "k" }; } } as never,
+    {} as never, { getConnectedModel: () => model } as never, { createKnowledgeDraft: async () => { modelCalls++; return { ok: true, draft: { title: "t", summary: "s", body: "b" } }; } } as never, {
+      getState: () => state, patchSession: patch => Object.assign(state, patch), getCurrentModelLabel: () => "local", getGuidanceContext: () => undefined
+    });
+  for (const remote of [model, { providerId: "lmStudio", modelId: "local", endpoint: "http://192.168.0.10:1234" }]) {
+    model = remote;
+    await coordinator.save();
+    assert.equal(modelCalls, 0); assert.match(state.statusMessage?.text ?? "", /このPC上のローカルLLM/);
+  }
+  model = { providerId: "lmStudio", modelId: "local", endpoint: "http://localhost:1234" };
   await coordinator.save();
-  assert.equal(modelCalls, 0); assert.match(state.statusMessage?.text ?? "", /共通ナレッジへ保存できません/);
+  assert.equal(modelCalls, 1);
+  assert.equal(created[0].referenceLocalOnly, true);
+  assert.deepEqual(created[0].referenceSourceIds, ["secret", "shared"]);
 });
 
 test("required Skills and documents share the input budget without separate kind caps", () => {

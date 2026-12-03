@@ -46,8 +46,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     extensionPath: context.extensionUri.fsPath }));
   const lmStudioServerService = new LmStudioServerService();
   const settingsService = new SettingsService(context.workspaceState);
+  const knowledgeStore = new KnowledgeStore(context.globalStorageUri);
   const referenceContext = new AdditionalContextCoordinator(new ContextSourceRegistry(context.workspaceState, context.globalState),
-    () => controller.onReferencesChanged(), () => settingsService.getSettings().excludedGlobs);
+    () => controller.onReferencesChanged(), () => settingsService.getSettings().excludedGlobs,
+    { isRevoked: id => knowledgeStore.isReferenceSourceRevoked(id), set: (id, revoked) => knowledgeStore.setReferenceSourceRevoked(id, revoked) });
   const controller = new NavigatorController(
     contextCollector,
     connectionService,
@@ -57,7 +59,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     settingsService,
     lmStudioServerService,
     new ConversationStore(conversationStorageUri),
-    new KnowledgeStore(context.globalStorageUri),
+    knowledgeStore,
     new FeedbackStore(context.globalStorageUri),
     new ProviderEvaluationStore(context.globalStorageUri),
     usageMeter,

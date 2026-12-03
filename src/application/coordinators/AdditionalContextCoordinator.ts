@@ -19,6 +19,14 @@ import { isReferenceTextPath, REFERENCE_TEXT_EXTENSIONS } from "../../shared/ref
  */
 export const REFERENCE_FULL_RESCAN_INTERVAL_MS = 30_000;
 
+/** 外部送信の許可を取り消した添付の記録。添付を外した後や、別の会話・ナレッジでも取り消しを守るために使う。 */
+export interface ReferenceRevocations {
+  /** 記録を読めない場合は undefined（添付が今の会話になければ、許可を確認できないものとして扱う） */
+  isRevoked(sourceId: string): boolean | undefined;
+  set(sourceId: string, revoked: boolean): Promise<void>;
+}
+const NO_REVOCATIONS: ReferenceRevocations = { isRevoked: () => false, set: async () => {} };
+
 export class AdditionalContextCoordinator implements vscode.Disposable {
   private documents: ReferenceDocument[] = [];
   private errors = new Map<string, string[]>();
@@ -35,7 +43,7 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
   public conversationId?: string;
   private readonly service = new ReferenceDocumentService();
   public constructor(private readonly registry: ContextSourceRegistry, private readonly changed: () => void,
-    private readonly excluded: () => readonly string[]) {}
+    private readonly excluded: () => readonly string[], private readonly revocations: ReferenceRevocations = NO_REVOCATIONS) {}
 
   public sources(): ContextSource[] { return this.registry.list(); }
   public async importLegacy(): Promise<void> {
@@ -102,6 +110,8 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
     this.invalidate(); this.installWatchers(); await this.refresh();
   }
   public async remove(id: string): Promise<void> {
+    // 許可を取り消した添付を外しても、取り消しは残す。
+    if (this.sources().some(source => source.id === id && source.localOnly) && !this.revocations.isRevoked(id)) await this.revocations.set(id, true);
     await this.registry.update(sources => sources.filter(source => source.id !== id));
     this.invalidate(); this.installWatchers(); await this.refresh();
   }
@@ -130,11 +140,15 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
       this.invalidate(); await this.refresh(); return;
     }
     if (option.action === "external" && await vscode.window.showWarningMessage(
-      `${source.label} の選択箇所と、その内容を含む回答・履歴が接続先の外部AIに送信されます。`, { modal: true }, "外部送信を許可") !== "外部送信を許可") return;
-    await this.registry.update(sources => sources.map(item => item.id !== id ? item : { ...item,
+      `${source.label} の選択箇所と、その内容を含む回答・履歴・ナレッジが接続先の外部AIに送信されます。`, { modal: true }, "外部送信を許可") !== "外部送信を許可") return;
+    const update = () => this.registry.update(sources => sources.map(item => item.id !== id ? item : { ...item,
       localOnly: option.action === "external" ? false : option.action === "local" ? true : item.localOnly,
       alwaysInclude: option.action === "full" ? true : option.action === "search" ? false : item.alwaysInclude,
       skillMode: option.action === "procedure" ? "procedure" : option.action === "reference" ? "reference" : item.skillMode }));
+    // 取り消しは、記録に失敗しても今の会話の設定には必ず反映する。許可は、設定を変えた後に取り消しの記録を消す。
+    if (option.action === "local") { try { await this.revocations.set(id, true); } finally { await update(); } }
+    else await update();
+    if (option.action === "external") await this.revocations.set(id, false);
     this.invalidate(); await this.refresh();
   }
   public async selectDocuments(id: string): Promise<void> {
@@ -231,19 +245,28 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
     }
     if (revision !== this.revision) throw stale();
   }
-  /** Recheck current permissions for prior answers as well as current excerpts. */
-  public protectHistory(entries: readonly ConversationEntry[]): ConversationEntry[] {
-    const sources = this.registry.list();
+  /**
+   * 過去の回答にも、現在の送信許可を適用する。制限するのは、許可を取り消した添付と、許可の記録がない旧データだけ。
+   * 添付を外した・無効にしただけでは制限しない（回答した時点で許可があったことは referenceLocalOnly に記録済み）。
+   */
+  public protectHistory(entries: readonly ConversationEntry[], sources: readonly ContextSource[] = this.registry.list()): ConversationEntry[] {
     return entries.map(entry => {
       if (entry.transmissionClass === "excluded") return entry;
       const ids = entry.requestPlan?.referenceSourceIds ?? entry.requestPlan?.referenceDocuments?.map(doc => doc.sourceId) ?? [];
       const restricted = ids.some(id => {
         const source = sources.find(source => source.id === id);
-        return !source || !source.enabled || source.localOnly;
+        const revoked = this.revocations.isRevoked(id);
+        return revoked || (source ? source.localOnly : revoked === undefined || entry.requestPlan?.referenceLocalOnly === undefined);
       });
       return restricted && entry.requestPlan ? { ...entry, transmissionClass: "localOnly", requestPlan: { ...entry.requestPlan, referenceLocalOnly: true } } : entry;
     });
   }
+  /** 今の会話でローカル限定になっている、または許可を取り消した添付を含むか */
+  public hasRestrictedSource(ids: readonly string[]): boolean {
+    const sources = this.registry.list();
+    return ids.some(id => this.revocations.isRevoked(id) || sources.some(source => source.id === id && source.localOnly));
+  }
+  /** 送信許可の記録がない旧ナレッジ用。今の会話で許可を確認できる場合だけ true */
   public canReuseReferenceSources(ids: readonly string[]): boolean {
     const sources = this.registry.list();
     return ids.every(id => sources.some(source => source.id === id && source.enabled && !source.localOnly));

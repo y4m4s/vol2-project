@@ -12,12 +12,16 @@ import type { ConversationEntry, GuidanceContext } from "../src/shared/types";
 let trusted = true;
 const events: ((uri?: { fsPath: string }) => void)[] = [];
 let watches = 0, disposed = 0;
+/** configure のメニューで選ぶ項目（先頭から順に使う） */
+const quickPicks: string[] = [];
 const openDialogs: { canSelectFiles: boolean; canSelectFolders: boolean }[] = [];
 const loader = Module as unknown as { _load(id: string, parent: unknown, isMain: boolean): unknown };
 const originalLoad = loader._load;
 const fileUri = (file: string) => ({ scheme: "file", fsPath: file, toString: () => pathToFileURL(file).href });
 loader._load = (id, parent, isMain) => id === "vscode" ? {
-  window: { showOpenDialog: async (options: { canSelectFiles: boolean; canSelectFolders: boolean }) => { openDialogs.push(options); return undefined; } },
+  window: { showOpenDialog: async (options: { canSelectFiles: boolean; canSelectFolders: boolean }) => { openDialogs.push(options); return undefined; },
+    showQuickPick: async (items: { action: string }[]) => { const action = quickPicks.shift(); return items.find(item => item.action === action); },
+    showWarningMessage: async (_text: string, _options: unknown, accept: string) => accept },
   Uri: { file: fileUri, parse: (uri: string) => fileUri(fileURLToPath(uri)) },
   RelativePattern: class { constructor(public base: unknown, public pattern: unknown) {} },
   workspace: {
@@ -36,6 +40,7 @@ loader._load = originalLoad;
 const context: GuidanceContext = { referencedFiles: [], diagnosticsSummary: [], recentEditsSummary: [], relatedSymbols: [] };
 let workspaceRoots: string[] = [];
 async function setup(t: TestContext, localOnly = true) {
+  quickPicks.splice(0);
   openDialogs.splice(0);
   trusted = true; watches = 0; disposed = 0; events.splice(0);
   const parent = path.resolve(os.tmpdir()), root = await fs.mkdtemp(path.join(parent, "navicom-coordinator-"));
@@ -48,9 +53,13 @@ async function setup(t: TestContext, localOnly = true) {
   const storage = { get: <T>(key: string) => data.get(key) as T | undefined, update: async (key: string, value: unknown) => { data.set(key, value); }, keys: () => [...data.keys()] };
   const empty = { ...storage, get: <T>() => undefined as T | undefined };
   let notifications = 0;
-  const coordinator = new AdditionalContextCoordinator(new ContextSourceRegistry(storage, empty), () => { notifications++; }, () => []);
+  const revoked = new Set<string>(), revocations = { readable: true, writable: true };
+  const coordinator = new AdditionalContextCoordinator(new ContextSourceRegistry(storage, empty), () => { notifications++; }, () => [], {
+    isRevoked: id => revocations.readable ? revoked.has(id) : undefined,
+    set: async (id, value) => { if (!revocations.writable) throw new Error("保存できません"); if (value) revoked.add(id); else revoked.delete(id); }
+  });
   t.after(() => coordinator.dispose());
-  return { root, coordinator, data, notifications: () => notifications };
+  return { root, coordinator, data, source, revoked, revocations, notifications: () => notifications };
 }
 
 test("catalog and excerpts apply the captured file's workspace root, path and language", async t => {
@@ -278,20 +287,85 @@ test("an in-flight scan cannot restore a disabled source", async t => {
   assert.equal(h.coordinator.view().sources[0].status, "disabled");
 });
 
-test("revoking a source also restricts prior and derived answers that carry its provenance", async t => {
+const answered = (referenceLocalOnly?: boolean): ConversationEntry[] => [{ id: "answer", role: "assistant", text: "DERIVED_DATA", createdAt: "2026-11-10", kind: "manual", transmissionClass: "cloudAllowed",
+  requestPlan: { kind: "manual", referenceSourceIds: ["source"], referenceLocalOnly, categories: [], targetFiles: [], excludedGlobs: [], estimatedSizeText: "" } }];
+
+test("disabling or removing a permitted source keeps its conversation usable in the cloud", async t => {
+  const h = await setup(t, false), entries = answered(false);
+  const transmission = () => h.coordinator.protectHistory(entries)[0].transmissionClass;
+  assert.equal(transmission(), "cloudAllowed");
+  await h.coordinator.setEnabled("source", false);
+  assert.equal(transmission(), "cloudAllowed");
+  await h.coordinator.remove("source");
+  assert.equal(transmission(), "cloudAllowed");
+  assert.equal(h.coordinator.hasRestrictedSource(["source"]), false);
+  h.coordinator.activate([], "another-conversation");
+  assert.equal(transmission(), "cloudAllowed");
+});
+
+test("revoking a source restricts prior and derived answers until it is permitted again", async t => {
+  const h = await setup(t, false), entries = answered(false);
+  const restricted = () => { const [entry] = h.coordinator.protectHistory(entries); return entry.transmissionClass === "localOnly" && entry.requestPlan?.referenceLocalOnly === true; };
+  quickPicks.push("local"); await h.coordinator.configure("source");
+  assert.equal(restricted(), true);
+  assert.equal(h.coordinator.hasRestrictedSource(["source"]), true);
+  assert.equal(h.coordinator.protectHistory([{ ...entries[0], transmissionClass: "excluded" }])[0].transmissionClass, "excluded");
+  await h.coordinator.setEnabled("source", false);
+  assert.equal(restricted(), true);
+  quickPicks.push("external"); await h.coordinator.configure("source");
+  assert.equal(restricted(), false);
+  assert.equal(h.coordinator.hasRestrictedSource(["source"]), false);
+  quickPicks.push("local"); await h.coordinator.configure("source");
+  await h.coordinator.remove("source");
+  assert.equal(restricted(), true, "removing a revoked source does not lift the revocation");
+  h.coordinator.activate([], "another-conversation");
+  assert.equal(h.coordinator.hasRestrictedSource(["source"]), true);
+});
+
+test("removing a source that was local-only before revocations were recorded still records it", async t => {
+  const h = await setup(t, true);
+  await h.coordinator.remove("source");
+  assert.deepEqual([...h.revoked], ["source"]);
+});
+
+test("a revocation that cannot be recorded still applies to the current conversation", async t => {
   const h = await setup(t, false);
-  const entries: ConversationEntry[] = [{ id: "answer", role: "assistant", text: "DERIVED_DATA", createdAt: "2026-11-10", kind: "manual", transmissionClass: "cloudAllowed",
-    requestPlan: { kind: "manual", referenceSourceIds: ["source"], categories: [], targetFiles: [], excludedGlobs: [], estimatedSizeText: "" } }];
-  assert.equal(h.coordinator.protectHistory(entries)[0].transmissionClass, "cloudAllowed");
+  h.revocations.writable = false;
+  quickPicks.push("local");
+  await assert.rejects(h.coordinator.configure("source"), /保存できません/);
+  assert.equal(h.coordinator.sources()[0].localOnly, true);
+  await assert.rejects(h.coordinator.remove("source"), /保存できません/);
+  assert.equal(h.coordinator.sources().length, 1, "an unrecorded revocation is not discarded by removing the source");
+});
+
+test("answers without a recorded permission, or with unreadable revocations, stay restricted once the source is gone", async t => {
+  const h = await setup(t, false);
+  const legacy = answered(undefined), recorded = answered(false);
+  const transmission = (entries: ConversationEntry[]) => h.coordinator.protectHistory(entries)[0].transmissionClass;
+  assert.equal(transmission(legacy), "cloudAllowed", "a permitted source in the conversation is enough");
+  h.revocations.readable = false;
+  assert.equal(transmission(recorded), "cloudAllowed");
+  await h.coordinator.remove("source");
+  assert.equal(transmission(recorded), "localOnly");
+  h.revocations.readable = true;
+  assert.equal(transmission(recorded), "cloudAllowed");
+  assert.equal(transmission(legacy), "localOnly");
+});
+
+test("a conversation that is not on screen is judged by its own attachments", async t => {
+  const h = await setup(t, false);
+  h.coordinator.activate([], "draft");
+  assert.equal(h.coordinator.protectHistory(answered(undefined))[0].transmissionClass, "localOnly");
+  assert.equal(h.coordinator.protectHistory(answered(undefined), [h.source])[0].transmissionClass, "cloudAllowed");
+  assert.equal(h.coordinator.protectHistory(answered(false), [{ ...h.source, localOnly: true }])[0].transmissionClass, "localOnly");
+});
+
+test("only sources that are permitted in the current conversation can reuse unrecorded knowledge", async t => {
+  const h = await setup(t, false);
   assert.equal(h.coordinator.canReuseReferenceSources(["source"]), true);
   assert.equal(h.coordinator.canReuseReferenceSources(["unknown"]), false);
   await h.coordinator.setEnabled("source", false);
   assert.equal(h.coordinator.canReuseReferenceSources(["source"]), false);
-  assert.equal(h.coordinator.protectHistory(entries)[0].transmissionClass, "localOnly");
-  assert.equal(h.coordinator.protectHistory(entries)[0].requestPlan?.referenceLocalOnly, true);
-  await h.coordinator.remove("source");
-  assert.equal(h.coordinator.protectHistory(entries)[0].transmissionClass, "localOnly");
-  assert.equal(h.coordinator.protectHistory([{ ...entries[0], transmissionClass: "excluded" }])[0].transmissionClass, "excluded");
 });
 
 test("sending re-hashes only the selected files instead of rescanning every registered document", async t => {

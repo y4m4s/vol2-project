@@ -466,6 +466,8 @@ export interface KnowledgeListItem {
 }
 
 export interface KnowledgeDetailViewData extends KnowledgeListItem {
+  /** verifiedLocal: このPC上のローカルLLMだけで再利用 / unknown: 添付資料の送信許可を確認できない旧データ */
+  referenceRestriction?: "verifiedLocal" | "unknown";
   body: string;
   createdAt: string;
   sourceConversation?: ConversationStreamListItem;
