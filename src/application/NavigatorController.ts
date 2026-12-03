@@ -148,7 +148,7 @@ interface StoredStuckSuggestion {
 function struggleObservation(topic: StuckTopicSnapshot): NonNullable<AutomaticGuidanceObservation["struggle"]> {
   return {
     level: "likely",
-    signals: topic.groups.map(group => ({ A: "persistent_error", B: "recurring_error", C: "edit_churn", D: "repeated_question", E: "idle_with_error" })[group]),
+    signals: topic.groups.map(group => ({ A: "persistent_error", B: "recurring_error", C: "edit_churn", D: "repeated_question", E: "idle_with_error", F: "prolonged_error" })[group]),
     topic: { kind: topic.kind, lineStart: (topic.lineStart ?? 0) + 1, lineEnd: (topic.lineEnd ?? topic.lineStart ?? 0) + 1, code: topic.code },
     durationSec: Math.round(topic.durationMs / 1000)
   };
@@ -194,7 +194,7 @@ export class NavigatorController implements vscode.Disposable {
   /** 比較を提示した時刻（`${学習中の言語}:${概念}:${言語}`）。同じ比較を30分は繰り返さない（セッション内のみ） */
   private readonly comparisonShownAt = new Map<string, number>();
   private learningSuggestion?: StoredLearningSuggestion;
-  /** つまずき検知（Phase 3a・シャドーモード）。記録だけで、表示や介入はしない */
+  /** つまずき検知（Phase 3a）。判定と記録だけを行い、表示や介入は LearningSupportCoordinator が行う */
   private readonly stuckDetection?: StuckDetectionCoordinator;
   private readonly learningSupport?: LearningSupportCoordinator;
   private readonly learningResolutionIds = new Map<string, { id: string; at: number }>();

@@ -3,22 +3,32 @@
  *
  * - vscode に依存せず、時刻は呼び出し側から渡す（テストで時計を注入できる）
  * - コード本文・診断メッセージは保持しない。保持するのは行番号・件数・時刻と、診断の「種類」を表すキーだけ
- * - Phase 3a はシャドーモード: 判定結果（状態の遷移）を返すだけで、表示や介入はしない
+ * - 判定結果（状態の遷移・評価）を返すだけで、表示や介入はしない（介入は LearningSupportCoordinator）
  *
  * 設計: docs/learning-support-design.md §4（r3）、仕様: docs/19-stuck-detection-shadow-mode.md
- * 数値はすべて検証用の仮設定（STUCK_HEURISTICS）。シャドーモードの記録で校正する。
+ * 数値はすべて検証用の仮設定（STUCK_HEURISTICS）。実機の記録で校正する。
  */
 
 export const STUCK_HEURISTICS = {
-  /** A: 同じ発生がこの時間以上続き、その間に周辺で編集が minEditsNearby 回以上あれば持続とみなす（H-1） */
+  /** A: 同じ発生が見えている時間の合計がこれ以上になり、その間に周辺で編集が minEditsNearby 回以上あれば持続とみなす（H-1） */
   persistentAfterMs: 90_000,
   persistentMinEditsNearby: 2,
   persistentPoints: 2,
+  /** F: A よりさらに長く見えていて、周辺の編集が複数の時間帯（窓）に分かれて続いていれば長期化とみなす（H-18） */
+  prolongedAfterMs: 300_000,
+  prolongedWindowMs: 30_000,
+  prolongedMinWindows: 4,
+  prolongedPoints: 3,
+  /** A・F は、最後の周辺編集からこの時間は減衰させない（取り組んでいる間は証拠が薄れない、H-19） */
+  effortHoldMs: 120_000,
   /** 「周辺の編集」とみなす行の幅（診断の範囲の前後） */
   nearbyLines: 5,
   /** B: 再発1回あたりの点（H-2）。再発の時間窓は消滅した時刻から数える */
   recurrencePoints: 2,
   recurrenceWindowMs: 180_000,
+  /** 入力中の点滅を再発に数えないための下限: 消える前に続けて見えていた時間と、消えていた時間（H-20） */
+  recurrenceMinVisibleMs: 15_000,
+  recurrenceMinAbsentMs: 3_000,
   /** A と B は「同じ診断が直らない」という1つの事実なので、上限を共有する */
   diagnosticGroupCap: 4,
   /** 発生の対応付けの許容距離（H-14） */
@@ -44,6 +54,8 @@ export const STUCK_HEURISTICS = {
   possibleScore: 3,
   likelyScore: 5,
   likelyMinGroups: 2,
+  /** 診断のない領域の論題は C と D しか得られない（最大4点）ため、Struggling の閾値を別にする（H-21） */
+  regionLikelyScore: 4,
   hysteresis: 1,
   /** スコアの半減期（H-10） */
   halfLifeMs: 300_000,
@@ -60,8 +72,8 @@ export const STUCK_HEURISTICS = {
 } as const;
 
 export type StuckState = "Calm" | "Watching" | "Struggling";
-/** A: 診断の持続、B: 診断の再発、C: 編集の往復、D: 質問の反復、E: 停滞（加点のみ・群に数えない） */
-export type StuckEvidenceGroup = "A" | "B" | "C" | "D" | "E";
+/** A: 診断の持続、B: 診断の再発、C: 編集の往復、D: 質問の反復、E: 停滞（加点のみ・群に数えない）、F: 診断の長期化 */
+export type StuckEvidenceGroup = "A" | "B" | "C" | "D" | "E" | "F";
 
 export interface StuckDiagnosticInput {
   /** 診断の種類（source・code・メッセージの形から作ったキー）。位置は含めない */
@@ -109,12 +121,6 @@ export type StuckEvent =
   | { type: "resolved"; documentKey: string; topicId: string; code?: string; durationMs: number; lastState: StuckState }
   | { type: "reopened"; documentKey: string; topicId: string; code?: string };
 
-interface ScoreEvent {
-  group: "A" | "B";
-  points: number;
-  at: number;
-}
-
 interface Occurrence {
   id: string;
   kindKey: string;
@@ -123,12 +129,23 @@ interface Occurrence {
   startLine: number;
   endLine: number;
   firstSeenAt: number;
+  /** 続けて見えている期間の始まり（消えている間は、直前の期間の始まり） */
+  visibleSince: number;
+  /** それより前に見えていた時間の合計 */
+  visibleMs: number;
   /** 対応先がなくなった時刻（消滅候補） */
   missingSince?: number;
   /** 持続（A）の判定に使う周辺編集の回数。必要回数で数えるのをやめる */
   nearbyEdits: number;
-  persistentAwarded: boolean;
-  events: ScoreEvent[];
+  /** 最後の周辺編集（A・F の減衰を始める時刻の基準） */
+  lastNearbyEditAt: number;
+  /** 長期化（F）の判定に使う、見えている間に周辺編集のあった時間帯。必要数で数えるのをやめる */
+  effortWindows: Set<number>;
+  /** A・F を加点した時刻 */
+  persistentAt?: number;
+  prolongedAt?: number;
+  /** B を加点した時刻 */
+  recurrences: number[];
   state: StuckState;
 }
 
@@ -173,8 +190,7 @@ export class StuckSignalTracker {
       for (const occurrence of doc.occurrences.values()) {
         const nearStart = occurrence.startLine - this.heuristics.nearbyLines;
         const nearEnd = occurrence.endLine + this.heuristics.nearbyLines;
-        if (!paste && !occurrence.persistentAwarded && occurrence.nearbyEdits < this.heuristics.persistentMinEditsNearby &&
-          edit.endLine >= nearStart && edit.startLine <= nearEnd) occurrence.nearbyEdits++;
+        if (!paste && edit.endLine >= nearStart && edit.startLine <= nearEnd) this.noteNearbyEdit(occurrence, now);
         if (occurrence.startLine > edit.endLine) {
           occurrence.startLine = Math.max(0, occurrence.startLine + delta);
           occurrence.endLine = Math.max(occurrence.startLine, occurrence.endLine + delta);
@@ -251,14 +267,17 @@ export class StuckSignalTracker {
         // 墓標から復元（消滅から3分以内の再発）。スコアと記録を引き継ぎ、Watching から再開する。
         doc.tombstones = doc.tombstones.filter((item) => item !== candidate.tombstone);
         occurrence.missingSince = undefined;
-        occurrence.events.push({ group: "B", points: this.heuristics.recurrencePoints, at: now });
+        occurrence.visibleSince = now;
+        occurrence.recurrences.push(now);
         occurrence.state = "Calm";
         doc.occurrences.set(occurrence.id, occurrence);
         events.push({ type: "reopened", documentKey, topicId: occurrence.id, code: occurrence.code });
       } else if (occurrence.missingSince !== undefined) {
-        // 消滅候補の間の再発
+        // 消滅候補の間の再発。入力の途中で出たり消えたりするだけの点滅は数えない。
+        if (occurrence.missingSince - occurrence.visibleSince >= this.heuristics.recurrenceMinVisibleMs &&
+          now - occurrence.missingSince >= this.heuristics.recurrenceMinAbsentMs) occurrence.recurrences.push(now);
         occurrence.missingSince = undefined;
-        occurrence.events.push({ group: "B", points: this.heuristics.recurrencePoints, at: now });
+        occurrence.visibleSince = now;
       }
     }
     const created = new Set<string>();
@@ -274,9 +293,12 @@ export class StuckSignalTracker {
         startLine: diagnostic.startLine,
         endLine: diagnostic.endLine,
         firstSeenAt: now,
+        visibleSince: now,
+        visibleMs: 0,
         nearbyEdits: 0,
-        persistentAwarded: false,
-        events: [],
+        lastNearbyEditAt: now,
+        effortWindows: new Set(),
+        recurrences: [],
         state: "Calm"
       };
       doc.occurrences.set(occurrence.id, occurrence);
@@ -285,6 +307,7 @@ export class StuckSignalTracker {
     for (const occurrence of doc.occurrences.values()) {
       if (!matchedOccurrences.has(occurrence.id) && !created.has(occurrence.id) && occurrence.missingSince === undefined) {
         occurrence.missingSince = now;
+        occurrence.visibleMs += now - occurrence.visibleSince;
       }
     }
     this.trimOccurrences(doc);
@@ -321,16 +344,17 @@ export class StuckSignalTracker {
 
       for (const occurrence of [...doc.occurrences.values()]) {
         if (occurrence.missingSince !== undefined) continue;
-        if (!occurrence.persistentAwarded && now - occurrence.firstSeenAt >= this.heuristics.persistentAfterMs &&
-          occurrence.nearbyEdits >= this.heuristics.persistentMinEditsNearby) {
-          occurrence.persistentAwarded = true;
-          occurrence.events.push({ group: "A", points: this.heuristics.persistentPoints, at: now });
-        }
-        const diagnosticPoints = Math.min(this.heuristics.diagnosticGroupCap,
-          occurrence.events.reduce((sum, event) => sum + this.decay(event.points, now - event.at), 0));
+        const visibleMs = this.visibleMs(occurrence, now);
+        if (occurrence.persistentAt === undefined && visibleMs >= this.heuristics.persistentAfterMs &&
+          occurrence.nearbyEdits >= this.heuristics.persistentMinEditsNearby) occurrence.persistentAt = now;
+        // 長期化は、まだ取り組んでいる（最近の周辺編集がある）ときだけ加点する。放置しているエラーには反応しない。
+        if (occurrence.prolongedAt === undefined && visibleMs >= this.heuristics.prolongedAfterMs &&
+          occurrence.effortWindows.size >= this.heuristics.prolongedMinWindows &&
+          now - occurrence.lastNearbyEditAt <= this.heuristics.effortHoldMs) occurrence.prolongedAt = now;
         const churn = churnPoints(occurrence.startLine - this.heuristics.nearbyLines, occurrence.endLine + this.heuristics.nearbyLines);
         const contributions: [StuckEvidenceGroup, number][] = [
-          ["A", diagnosticPoints],
+          ["A", this.diagnosticPoints(occurrence, now)],
+          ["F", this.prolongedPoints(occurrence, now)],
           ["C", churn],
           ["D", questionPoints],
           ["E", idle ? this.heuristics.idlePoints : 0]
@@ -350,7 +374,7 @@ export class StuckSignalTracker {
         }
       }
 
-      // 診断を伴わない編集の往復（領域の論題）。群は C と D しかないので、両方そろわないと Struggling にならない。
+      // 診断を伴わない編集の往復（領域の論題）。群は C と D しかないので、両方が最大までそろわないと Struggling にならない。
       for (const bucket of new Set([...doc.churn.keys(), ...doc.regionStates.keys()])) {
         const start = bucket * this.heuristics.churnBucketLines;
         const churn = this.churnPointsFor(doc, start, start + this.heuristics.churnBucketLines - 1);
@@ -361,7 +385,7 @@ export class StuckSignalTracker {
         const contributions: [StuckEvidenceGroup, number][] = overlapsDiagnostic ? [] : [["C", churn], ["D", churn > 0 ? questionPoints : 0]];
         const score = contributions.reduce((sum, [, points]) => sum + points, 0);
         const groups = contributions.filter(([, points]) => points >= 1).map(([group]) => group);
-        const next = this.nextState(current.state, score, groups.length);
+        const next = this.nextState(current.state, score, groups.length, this.heuristics.regionLikelyScore);
         this.assessments.set(JSON.stringify([documentKey, `region-${bucket}`]), {
           documentKey, topicId: `region-${bucket}`, kind: "region", state: next, score: round(score), groups,
           durationMs: now - current.since, lineStart: start, lineEnd: start + this.heuristics.churnBucketLines - 1
@@ -379,7 +403,7 @@ export class StuckSignalTracker {
 
   /**
    * 次に evaluate() を呼ぶべき時刻。追跡するものがなければ undefined（タイマーを張らない）。
-   * ポーリングではなく、持続・解決・墓標の期限・停滞・チャーンの窓の終わりのうち最も早い時刻にする。
+   * ポーリングではなく、持続・長期化・解決・墓標の期限・停滞・チャーンの窓の終わりのうち最も早い時刻にする。
    */
   public nextDeadline(now: number): number | undefined {
     const deadlines: number[] = [];
@@ -388,7 +412,9 @@ export class StuckSignalTracker {
       for (const occurrence of doc.occurrences.values()) {
         if (occurrence.missingSince !== undefined) deadlines.push(occurrence.missingSince + this.heuristics.resolveAfterMs);
         else {
-          if (!occurrence.persistentAwarded) deadlines.push(occurrence.firstSeenAt + this.heuristics.persistentAfterMs);
+          const visibleMs = this.visibleMs(occurrence, now);
+          if (occurrence.persistentAt === undefined) deadlines.push(now + this.heuristics.persistentAfterMs - visibleMs);
+          if (occurrence.prolongedAt === undefined) deadlines.push(now + this.heuristics.prolongedAfterMs - visibleMs);
           if (this.lastActivityAt !== undefined && this.lastActivityDocument === documentKey) {
             deadlines.push(this.lastActivityAt + this.heuristics.idleAfterMs);
           }
@@ -410,8 +436,7 @@ export class StuckSignalTracker {
     const result: StuckTopicSnapshot[] = [];
     for (const [documentKey, doc] of this.documents) {
       for (const occurrence of doc.occurrences.values()) {
-        const score = Math.min(this.heuristics.diagnosticGroupCap,
-          occurrence.events.reduce((sum, event) => sum + this.decay(event.points, now - event.at), 0));
+        const score = this.diagnosticPoints(occurrence, now) + this.prolongedPoints(occurrence, now);
         result.push({ documentKey, topicId: occurrence.id, kind: "diagnostic", state: occurrence.state, score: round(score),
           groups: [], code: occurrence.code, durationMs: now - occurrence.firstSeenAt });
       }
@@ -533,7 +558,7 @@ export class StuckSignalTracker {
       if (points < 1) continue;
       if (group === "A") {
         // 表示用に A / B を区別する（群の数としては1つ）
-        if (occurrence.events.some((event) => event.group === "A")) groups.push("A");
+        if (occurrence.persistentAt !== undefined) groups.push("A");
         else groups.push("B");
         continue;
       }
@@ -542,13 +567,43 @@ export class StuckSignalTracker {
     return groups;
   }
 
-  private nextState(current: StuckState, score: number, groupCount: number): StuckState {
+  private noteNearbyEdit(occurrence: Occurrence, now: number): void {
+    occurrence.lastNearbyEditAt = now;
+    if (occurrence.nearbyEdits < this.heuristics.persistentMinEditsNearby) occurrence.nearbyEdits++;
+    if (occurrence.missingSince === undefined && occurrence.effortWindows.size < this.heuristics.prolongedMinWindows) {
+      occurrence.effortWindows.add(Math.floor((now - occurrence.firstSeenAt) / this.heuristics.prolongedWindowMs));
+    }
+  }
+
+  /** 見えている時間の合計。消えている間は増えない。 */
+  private visibleMs(occurrence: Occurrence, now: number): number {
+    return occurrence.visibleMs + (occurrence.missingSince === undefined ? now - occurrence.visibleSince : 0);
+  }
+
+  /** A と B の点（上限を共有する） */
+  private diagnosticPoints(occurrence: Occurrence, now: number): number {
+    const recurrence = occurrence.recurrences.reduce((sum, at) => sum + this.decay(this.heuristics.recurrencePoints, now - at), 0);
+    return Math.min(this.heuristics.diagnosticGroupCap, recurrence + this.effortPoints(occurrence, this.heuristics.persistentPoints, occurrence.persistentAt, now));
+  }
+
+  /** F の点 */
+  private prolongedPoints(occurrence: Occurrence, now: number): number {
+    return this.effortPoints(occurrence, this.heuristics.prolongedPoints, occurrence.prolongedAt, now);
+  }
+
+  /** 続いている状態を表す証拠（A・F）の点。取り組んでいる間は保ち、離れてから減衰させる。 */
+  private effortPoints(occurrence: Occurrence, points: number, awardedAt: number | undefined, now: number): number {
+    if (awardedAt === undefined) return 0;
+    return this.decay(points, now - Math.max(awardedAt, occurrence.lastNearbyEditAt + this.heuristics.effortHoldMs));
+  }
+
+  private nextState(current: StuckState, score: number, groupCount: number, likelyScore: number = this.heuristics.likelyScore): StuckState {
     const h = this.heuristics;
-    const likely = score >= h.likelyScore && groupCount >= h.likelyMinGroups;
+    const likely = score >= likelyScore && groupCount >= h.likelyMinGroups;
     if (likely) return "Struggling";
     if (current === "Struggling") {
       // ヒステリシス: 少し下がっただけでは状態を戻さない
-      if (score >= h.likelyScore - h.hysteresis && groupCount >= h.likelyMinGroups) return "Struggling";
+      if (score >= likelyScore - h.hysteresis && groupCount >= h.likelyMinGroups) return "Struggling";
       return score >= h.possibleScore - h.hysteresis ? "Watching" : "Calm";
     }
     if (score >= h.possibleScore) return "Watching";

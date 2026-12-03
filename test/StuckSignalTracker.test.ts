@@ -50,6 +50,109 @@ test("S1: 持続・往復・再発がそろうと Struggling になる", () => {
   assert.equal(struggling.at(-1)?.code, "2322");
 });
 
+/** 5秒ごとに評価しながら場面を再生し、その間の遷移・解決と最後の評価を返す */
+function play(steps: [number, (tracker: StuckSignalTracker, now: number) => unknown][], until: number) {
+  const tracker = new StuckSignalTracker(), events: StuckEvent[] = [];
+  const queue = [...steps].sort((a, b) => a[0] - b[0]);
+  for (let now = 0; now <= until; now += 1 * S) {
+    while (queue.length && queue[0][0] <= now) {
+      const result = queue.shift()![1](tracker, now);
+      if (Array.isArray(result)) events.push(...result as StuckEvent[]);
+    }
+    events.push(...tracker.evaluate(now, FOCUSED));
+  }
+  return { tracker, events, reached: transitions(events).map(event => event.to), struggling: transitions(events).find(event => event.to === "Struggling") };
+}
+const shown = (...items: StuckDiagnosticInput[]) => (tracker: StuckSignalTracker, now: number) => tracker.noteDiagnostics(DOC, items, now);
+const typed = (line: number, inserted: number, deleted: number) => (tracker: StuckSignalTracker, now: number) => tracker.noteEdit(DOC, [typing(line, inserted, deleted)], now);
+const asked = (text: string) => (tracker: StuckSignalTracker, now: number) => tracker.noteQuestion(DOC, text, now);
+type Steps = Parameters<typeof play>[0];
+
+test("同じエラーに1分ごとに手を入れ続けて5分直らなければ、Struggling になり、取り組んでいる間は続く", () => {
+  const steps: Steps = [[0, shown(error(10))]];
+  for (let minute = 1; minute < 15; minute++) steps.push([minute * 60 * S, typed(10, 5, 1)]);
+  const { struggling, reached, tracker } = play(steps, 15 * 60 * S);
+  assert.equal(struggling?.durationMs, STUCK_HEURISTICS.prolongedAfterMs);
+  assert.deepEqual(struggling?.groups.filter(group => group !== "E"), ["A", "F"]);
+  assert.equal(reached.at(-1), "Struggling");
+  // 離れて時間がたてば戻る
+  assert.equal(transitions(tracker.evaluate(40 * 60 * S, { focused: false, debugging: false })).at(-1)?.to, "Calm");
+});
+
+test("同じエラーを直そうと書いては消すを5分続けると Struggling になる", () => {
+  const steps: Steps = [[0, shown(error(10))]];
+  for (let i = 1; i < 30; i++) steps.push([i * 10 * S, typed(10, i % 2 ? 8 : 0, i % 2 ? 0 : 8)]);
+  const { struggling } = play(steps, 6 * 60 * S);
+  assert.ok(struggling);
+  assert.ok(struggling.durationMs <= STUCK_HEURISTICS.prolongedAfterMs);
+});
+
+test("持続するエラーに手を入れながら同じ質問を2回し、手が止まると、減衰で届かなくならず Struggling になる", () => {
+  const steps: Steps = [[0, shown(error(10))]];
+  for (const at of [60, 120, 180, 240]) steps.push([at * S, typed(10, 5, 1)]);
+  steps.push([170 * S, asked("このエラーの直し方を教えて")], [200 * S, asked("このエラーの直し方を教えて")]);
+  const { struggling, reached } = play(steps, 250 * S);
+  assert.equal(reached[0], "Watching");
+  assert.deepEqual(struggling?.groups, ["A", "D", "E"]);
+  assert.equal(struggling?.score, STUCK_HEURISTICS.persistentPoints + STUCK_HEURISTICS.questionPoints + STUCK_HEURISTICS.idlePoints);
+});
+
+test("エラーの出ない論理の間違いでも、書いては消す往復と同じ質問の反復がそろえば Struggling になる", () => {
+  const steps: Steps = [];
+  for (let i = 0; i < 96; i++) steps.push([i * 5 * S, typed(20, i % 2 ? 0 : 12, i % 2 ? 12 : 0)]);
+  steps.push([180 * S, asked("合計が合わない理由を教えて")]);
+  assert.equal(play(steps, 480 * S).struggling, undefined, "往復だけでは Struggling にしない");
+  steps.push([360 * S, asked("合計が合わない理由を教えて")]);
+  const { struggling } = play(steps, 480 * S);
+  assert.equal(struggling?.kind, "region");
+  assert.deepEqual(struggling?.groups, ["C", "D"]);
+});
+
+test("入力中にエラーが点滅するだけでは、再発にも持続にも数えない", () => {
+  for (const gap of [1, 2, 3, 6, 10]) {
+    const steps: Steps = [];
+    for (let i = 0; i < 12; i++) steps.push([i * gap * S, typed(10, 4, 0)], [i * gap * S, i % 2 ? shown() : shown(error(10))]);
+    const { reached, events } = play(steps, 12 * gap * S + 200 * S);
+    assert.deepEqual(reached, [], `${gap}秒間隔の点滅`);
+    assert.deepEqual(events.filter(event => event.type === "resolved").map(event => event.type === "resolved" && event.lastState), ["Calm"]);
+  }
+});
+
+test("再発は、しばらく見えていたエラーが一度消えて戻った場合だけ数える", () => {
+  const score = (visible: number, absent: number) => {
+    const tracker = new StuckSignalTracker();
+    tracker.noteDiagnostics(DOC, [error(10)], 0);
+    tracker.noteDiagnostics(DOC, [], visible);
+    tracker.noteDiagnostics(DOC, [error(10)], visible + absent);
+    return tracker.snapshot(visible + absent)[0].score;
+  };
+  const { recurrenceMinVisibleMs: visible, recurrenceMinAbsentMs: absent, recurrencePoints } = STUCK_HEURISTICS;
+  assert.equal(score(visible, absent), recurrencePoints);
+  assert.equal(score(visible - 1, absent), 0);
+  assert.equal(score(visible, absent - 1), 0);
+});
+
+test("見えている時間だけを持続に数え、消えている間は数えない", () => {
+  const tracker = new StuckSignalTracker();
+  tracker.noteDiagnostics(DOC, [error(10)], 0);
+  backAndForth(tracker, 10, 1 * S, 2);
+  tracker.noteDiagnostics(DOC, [], 50 * S);
+  tracker.noteDiagnostics(DOC, [error(10)], 52 * S);
+  tracker.evaluate(91 * S, FOCUSED);
+  assert.equal(tracker.snapshot(91 * S)[0].score, 0, "見えていたのは89秒");
+  tracker.evaluate(92 * S, FOCUSED);
+  assert.equal(tracker.snapshot(92 * S)[0].score, STUCK_HEURISTICS.persistentPoints);
+});
+
+test("編集せずに残しているエラーや、以前に触ったきりのエラーは長期化とみなさない", () => {
+  assert.deepEqual(play([[0, shown(error(10))], [1 * S, typed(10, 5, 0)]], 15 * 60 * S).reached, []);
+  // 最初の2分だけ取り組み、その後は離れた行を編集している
+  const steps: Steps = [[0, shown(error(10))]];
+  for (let i = 1; i <= 8; i++) steps.push([i * 15 * S, typed(10, 5, 1)]);
+  for (let i = 9; i <= 60; i++) steps.push([i * 15 * S, typed(200, 5, 1)]);
+  assert.equal(play(steps, 15 * 60 * S).struggling, undefined);
+});
+
 test("S2: ファイル名の変更などの一括変更の直後は、往復に数えない", () => {
   const tracker = new StuckSignalTracker();
   tracker.noteDiagnostics(DOC, [error(10)], 0);

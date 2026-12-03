@@ -57,7 +57,7 @@ export function formatSummary(summary, fileCount) {
     `対象のログ: ${fileCount}ファイル / stuck_* の記録: ${summary.total}件 / 墓標からの再発: ${summary.reopened}件`, "",
     "## 記録の種類", table(summary.byEvent, "記録"), "",
     "## 状態の遷移", table(summary.byTransition, "遷移"), "",
-    "## Watching・Struggling になったときの根拠（A 持続・B 再発・C 往復・D 質問の反復・E 停滞）", table(summary.byEvidence, "状態: 根拠"), "",
+    "## Watching・Struggling になったときの根拠（A 持続・B 再発・C 往復・D 質問の反復・E 停滞・F 長期化）", table(summary.byEvidence, "状態: 根拠"), "",
     "## 解決時の状態", table(summary.resolvedByLastState, "状態"), "",
     "## 振り返り用の一覧",
     "その時刻に実際につまずいていたかを「判定」に書き込む（当たり / 外れ）。外れの多い根拠の閾値を `STUCK_HEURISTICS` で調整する。", ""

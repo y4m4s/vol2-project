@@ -22,8 +22,8 @@ export interface StuckDetectionHost {
 const MAX_DIAGNOSTICS_PER_DOCUMENT = 50;
 
 /**
- * つまずき検知のシャドーモード（Phase 3a）。VS Code のイベントを StuckSignalTracker へ渡し、
- * 状態の変化を NaviCom Diagnostics に記録するだけで、表示や AI の呼び出しはしない。
+ * つまずき検知（Phase 3a）。VS Code のイベントを StuckSignalTracker へ渡し、状態の変化を
+ * NaviCom Diagnostics への記録とホストへの通知に使う。表示や AI の呼び出しはしない。
  *
  * - 既存のイベント購読（NavigatorController）から通知を受ける。新しく購読するのはウィンドウのフォーカスだけ
  * - 対象はワークスペース内の file スキームの文書で、除外ファイルは追跡しない
@@ -98,7 +98,10 @@ export class StuckDetectionCoordinator implements vscode.Disposable {
     for (const document of documents) {
       const key = this.trackedKey(document);
       if (!key) continue;
-      const diagnostics = vscode.languages.getDiagnostics(document.uri).slice(0, MAX_DIAGNOSTICS_PER_DOCUMENT).map(toStuckDiagnostic);
+      // 追跡するのはエラーだけ。警告が多いファイルでもエラーを落とさないよう、絞ってから件数を限る。
+      const diagnostics = vscode.languages.getDiagnostics(document.uri)
+        .filter(diagnostic => diagnostic.severity === vscode.DiagnosticSeverity.Error)
+        .slice(0, MAX_DIAGNOSTICS_PER_DOCUMENT).map(toStuckDiagnostic);
       this.record(this.tracker.noteDiagnostics(key, diagnostics, now));
     }
     this.evaluate();
