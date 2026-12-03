@@ -99,7 +99,7 @@ export class RequestPlanCoordinator {
       ...this.host.getPromptExtras?.(result.context, result.requestPlan, userPrompt),
       modelProfile: this.host.getModelProfile?.()
     });
-    return { ...result, automaticObservation: prepared.automaticObservation };
+    return { ...prepared, ...result };
   }
 
   /** 文書・診断・ワークスペースの変更で、キーに表れない収集結果も破棄する。 */

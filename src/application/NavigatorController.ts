@@ -78,7 +78,7 @@ import { DEFAULT_LEARNING_PROFILE, languageLabel, toLanguageFamily, type Languag
 import { findConcept } from "../shared/languageConcepts";
 import type { AdditionalContextCoordinator } from "./coordinators/AdditionalContextCoordinator";
 import { isVerifiedReferenceLocalModel, ReferenceContextError, splitReferencesForDestination, type ReferenceAction } from "../shared/referenceContext";
-import { REFERENCE_SEARCH_LIMITS } from "../services/ReferenceRetrieval";
+import { REFERENCE_SEARCH_LIMITS, type ReferenceSearchRequest } from "../services/ReferenceRetrieval";
 import {
   AdviceMode,
   AiProviderId,
@@ -279,7 +279,9 @@ export class NavigatorController implements vscode.Disposable {
         },
         resolveReferenceContext: async (context, question) => {
           if (!this.referenceContext) return context;
-          const resolved = await this.referenceContext.resolve(context, question, context.activeFilePath);
+          const resolved = await this.referenceContext.resolve(context, question, {
+            activePath: context.activeFilePath, verifiedLocal: this.isConnectedModelVerifiedLocal()
+          });
           const { sent, withheld } = splitReferencesForDestination(resolved, this.isConnectedModelVerifiedLocal());
           return { ...context, referenceDocuments: sent, withheldReferenceDocuments: withheld, referenceRevision: this.referenceContext.revision };
         },
@@ -1458,7 +1460,7 @@ export class NavigatorController implements vscode.Disposable {
           automaticObservation
         ));
 
-        prepared = await this.attachReferenceContext(prepared, "", preview.activeFilePath);
+        prepared = await this.attachReferenceContext(prepared, "");
         if (this.contextCollector.automaticEditorSnapshot() !== automaticEditorSnapshot) {
           preparationStale = true;
           this.requeueStaleAutomaticTrigger(event, automaticDocumentSnapshot);
@@ -1816,7 +1818,7 @@ export class NavigatorController implements vscode.Disposable {
         options.slashCommandScope
       ), options.userPrompt);
     if (prepared.context.referenceRevision !== this.referenceContext?.revision) {
-      prepared = await this.attachReferenceContext(prepared, options.userPrompt ?? "", preview.activeFilePath);
+      prepared = await this.attachReferenceContext(prepared, options.userPrompt ?? "");
     }
     if (this.sessionStore.getState().requestState !== preparationState) return { ok: false };
     this.clearSelectionAfterContextCapture(options.kind, prepared.context);
@@ -1876,7 +1878,7 @@ export class NavigatorController implements vscode.Disposable {
       }
       prepared = refreshed;
     }
-    prepared = await this.applyReferenceDestination(prepared, options.userPrompt ?? "", preview.activeFilePath);
+    prepared = await this.applyReferenceDestination(prepared, options.userPrompt ?? "");
     // A bounded, provider-independent planning turn lets the model choose search terms.
     // Automatic guidance stays on the local search path and creates no extra model request.
     let catalogLocalOnly = false;
@@ -1885,7 +1887,8 @@ export class NavigatorController implements vscode.Disposable {
     if (options.kind !== "always" && this.referenceContext && !tokenSource.token.isCancellationRequested) {
       const model = this.connectionService.getConnectedModel();
       const catalog = await this.referenceContext.catalog(prepared.context, options.userPrompt ?? "",
-        isVerifiedReferenceLocalModel(model), Math.min(REFERENCE_SEARCH_LIMITS.catalogChars, Math.floor(deriveModelProfile(model?.profileSource).contextBudget * 0.75)));
+        isVerifiedReferenceLocalModel(model), Math.min(REFERENCE_SEARCH_LIMITS.catalogChars, Math.floor(deriveModelProfile(model?.profileSource).contextBudget * 0.75)),
+        prepared.referenceActiveFilePath);
       if (tokenSource.token.isCancellationRequested) return { ok: false };
       if (!vscode.workspace.isTrusted) throw new ReferenceContextError("ワークスペースの信頼が変更されたため、資料の送信を中止しました。");
       if (catalog.length) {
@@ -1896,11 +1899,7 @@ export class NavigatorController implements vscode.Disposable {
         const search = retrieval?.search;
         if (tokenSource.token.isCancellationRequested) return { ok: false };
         if (search && (search.queries.length || search.documentIds.length)) {
-          const resolved = await this.referenceContext.resolve(prepared.context, options.userPrompt ?? "", preview.activeFilePath, true, search);
-          const { sent, withheld } = splitReferencesForDestination(resolved, isVerifiedReferenceLocalModel(this.connectionService.getConnectedModel()));
-          prepared = this.requestPlanCoordinator.externalize({ ...prepared,
-            context: { ...prepared.context, referenceDocuments: sent, withheldReferenceDocuments: withheld, referenceRevision: this.referenceContext.revision }
-          }, options.userPrompt);
+          prepared = await this.attachReferenceContext(prepared, options.userPrompt ?? "", search);
         }
       }
     }
@@ -2444,9 +2443,11 @@ export class NavigatorController implements vscode.Disposable {
     return this.contextCollector.collectGuidanceContextWithWorkspace(settings, baseContext);
   }
 
-  private async attachReferenceContext(prepared: PreparedGuidanceRequest, question: string, activePath?: string): Promise<PreparedGuidanceRequest> {
+  private async attachReferenceContext(prepared: PreparedGuidanceRequest, question: string, search?: ReferenceSearchRequest): Promise<PreparedGuidanceRequest> {
     if (!this.referenceContext) return prepared;
-    const resolved = await this.referenceContext.resolve(prepared.context, question, activePath, true);
+    const resolved = await this.referenceContext.resolve(prepared.context, question, {
+      activePath: prepared.referenceActiveFilePath, fresh: true, search, verifiedLocal: this.isConnectedModelVerifiedLocal()
+    });
     const { sent, withheld } = splitReferencesForDestination(resolved, this.isConnectedModelVerifiedLocal());
     return this.requestPlanCoordinator.externalize({ ...prepared,
       context: { ...prepared.context, referenceDocuments: sent, withheldReferenceDocuments: withheld, referenceRevision: this.referenceContext.revision }
@@ -2454,17 +2455,13 @@ export class NavigatorController implements vscode.Disposable {
   }
 
   /**
-   * Re-apply the local-only boundary for the provider chosen by routing. Withheld excerpts carry no
-   * text, so a local destination that can use them resolves again; any other destination only drops.
+   * Re-rank against the new destination's eligible sources after a local/cloud routing change.
    */
-  private async applyReferenceDestination(prepared: PreparedGuidanceRequest, question: string, activePath?: string): Promise<PreparedGuidanceRequest> {
+  private async applyReferenceDestination(prepared: PreparedGuidanceRequest, question: string): Promise<PreparedGuidanceRequest> {
     if (!this.referenceContext) return prepared;
     const local = this.isConnectedModelVerifiedLocal();
-    if (local && prepared.context.withheldReferenceDocuments?.length) return this.attachReferenceContext(prepared, question, activePath);
-    if (local || !prepared.context.referenceDocuments?.some(doc => doc.localOnly)) return prepared;
-    const { sent, withheld } = splitReferencesForDestination(prepared.context.referenceDocuments, false);
-    return this.requestPlanCoordinator.externalize({ ...prepared, context: { ...prepared.context, referenceDocuments: sent,
-      withheldReferenceDocuments: [...(prepared.context.withheldReferenceDocuments ?? []), ...withheld] } }, question);
+    const needsRanking = local ? prepared.context.withheldReferenceDocuments?.length : prepared.context.referenceDocuments?.some(doc => doc.localOnly);
+    return needsRanking ? this.attachReferenceContext(prepared, question) : prepared;
   }
 
   private isConnectedModelVerifiedLocal(): boolean {

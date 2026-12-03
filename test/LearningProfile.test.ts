@@ -110,10 +110,23 @@ test("入力予算に収まらない背景は途中で切らずに丸ごと省�
   const contextBudget = Math.ceil((buildGuidancePrompt(input).length + 60) / 3);
   const modelProfile = { delimiter: "xml" as const, contextBudget, terse: true };
   const blocks: string[] = [];
-  const prompt = buildGuidancePrompt({ ...input, modelProfile, learnerBackground: background }, (category) => blocks.push(category));
+  const prompt = buildGuidancePrompt({ ...input, modelProfile, learnerBackground: { ...background, source: "inline" } }, (category) => blocks.push(category));
   assert.equal(blocks.includes("learningProfile"), false);
   assert.doesNotMatch(prompt, /learner-background/);
   assert.equal(prompt, buildGuidancePrompt({ ...input, modelProfile }));
+});
+
+test("/compare retains its resolved language when the selected code fills the input budget", () => {
+  for (const delimiter of ["xml", "markdown"] as const) {
+    const modelProfile = { delimiter, contextBudget: 2200, terse: true };
+    const blocks: string[] = [];
+    const prompt = buildGuidancePrompt({ kind: "context", slashCommand: "compare", modelProfile,
+      learnerBackground: { ...background, source: "command" }, context: { ...context, selectedText: "x".repeat(4000) } },
+    category => blocks.push(category));
+    assert.match(prompt, /<learner-background>\n- 比較に使う既知の言語: PHP\n<\/learner-background>/);
+    assert.ok(blocks.includes("learningProfile"));
+    assert.ok(prompt.length <= modelProfile.contextBudget * 3);
+  }
 });
 
 test("送信予定には、背景を送るときだけ「学習プロファイル」を出す", () => {

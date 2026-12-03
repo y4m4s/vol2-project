@@ -29,8 +29,8 @@ const LEVEL_OPTIONS: Array<SettingsSelectOption<LevelValue>> = [
 const MODE_DESCRIPTIONS: Record<LearningProfileDraft["comparisonMode"], string> = {
   off: "登録した言語を、どの相談でもAIへ送りません",
   onRequest: "/compare や言語を指定した比較の質問のときだけ使います",
-  suggest: "加えて、比較が役立ちそうな回答の後に控えめな提案を出します（押したときだけAIを呼びます）",
-  auto: "加えて、比較が役立ちそうなときに助言の中へ短い比較を含めます"
+  suggest: "TypeScript・JavaScript の編集中に、比較が役立ちそうな回答の後で提案します。他の言語の編集中も /compare で比較できます。",
+  auto: "TypeScript・JavaScript の編集中に、比較が役立ちそうなときは助言に短い比較を含めます。他の言語の編集中も /compare で比較できます。"
 };
 
 export function LearningProfileSettings({

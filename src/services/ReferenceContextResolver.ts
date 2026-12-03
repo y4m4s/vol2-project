@@ -39,16 +39,20 @@ export function isExcludedByReferenceStatus(source: ContextSource, document: Ref
   return obsolete && ![question, additionalContext].some(text => historical.test(text.normalize("NFKC")));
 }
 
+export function matchesReferenceScope(source: ContextSource, language: string | undefined, relativePath: string, root?: string): boolean {
+  return source.enabled && (!source.workspaceRoot || source.workspaceRoot === root) &&
+    (!source.languages.length || source.languages.includes(language ?? "")) &&
+    (!source.appliesTo.length || Boolean(relativePath && isPathExcluded(relativePath, source.appliesTo)));
+}
+
 export function resolveReferenceContext(sources: readonly ContextSource[], documents: readonly ReferenceDocument[], context: GuidanceContext,
   question: string, activeRelativePath: string, activeRoot?: string, preferredDocumentIds: readonly string[] = [], searchQueries: readonly string[] = []): ReferenceExcerpt[] {
   // Each bounded AI query gets its own extraction budget, independent of long questions or task text.
   const primary = [...new Set([...searchQueries.flatMap(referenceQueryTerms), ...referenceQueryTerms(`${question}\n${context.additionalContext ?? ""}`)])];
   const secondary = referenceQueryTerms(`${context.activeFileLanguage ?? ""}\n${context.selectedText ?? context.activeFileExcerpt?.slice(0, 2000) ?? ""}\n${context.diagnosticsSummary.map(d => d.message).join("\n")}`);
   const ranked: { excerpt: ReferenceExcerpt; score: number; priority: number }[] = [];
-  for (const source of sources.filter(source => source.enabled)) {
-    if (source.workspaceRoot && source.workspaceRoot !== activeRoot) continue;
-    if (source.languages.length && !source.languages.includes(context.activeFileLanguage ?? "")) continue;
-    if (source.appliesTo.length && (!activeRelativePath || !isPathExcluded(activeRelativePath, source.appliesTo))) continue;
+  for (const source of sources) {
+    if (!matchesReferenceScope(source, context.activeFileLanguage, activeRelativePath, activeRoot)) continue;
     for (const doc of documents.filter(doc => doc.sourceId === source.id)) {
       const pinned = source.selectedPaths.includes(doc.relativePath);
       const requested = preferredDocumentIds.includes(doc.id);

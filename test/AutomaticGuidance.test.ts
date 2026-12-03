@@ -241,8 +241,14 @@ test("manual retrieval uses model-selected references and records catalog proven
     text: "MODEL_REQUESTED_REFERENCE", startLine: 1, endLine: 1, reason: "AIが参照を要求", localOnly: false, mode: "reference" };
   Object.assign(h.driver, { feedbackStore: { getTendencySummary: () => undefined },
     referenceContext: { revision: 1, protectHistory: (entries: unknown) => entries,
-      catalog: async () => [{ id: "guide", sourceId: "source", path: "docs/guide.md", title: "Guide", localOnly: false }],
-      resolve: async (_context: GuidanceContext, _question: string, _path: string, _fresh: boolean, search?: { documentIds: string[] }) => search?.documentIds.includes("guide") ? [selected] : [],
+      catalog: async (_context: GuidanceContext, _question: string, _local: boolean, _budget: number, activePath?: string) => {
+        assert.equal(activePath, h.context.activeFilePath);
+        return [{ id: "guide", sourceId: "source", path: "docs/guide.md", title: "Guide", localOnly: false }];
+      },
+      resolve: async (_context: GuidanceContext, _question: string, options: { activePath?: string; search?: { documentIds: string[] } }) => {
+        assert.equal(options.activePath, h.context.activeFilePath);
+        return options.search?.documentIds.includes("guide") ? [selected] : [];
+      },
       validate: async () => {} },
     adviceService: { requestGuidance: async (input: GuidanceRequestInput) => { sent.push(input); return { ok: true, text: "助言", usage: { inputTokens: 50, outputTokens: 20 },
       responseMetadata: { attemptCount: 1, providerRequestCount: 1 } }; },

@@ -8,7 +8,7 @@ import { ContextSourceRegistry } from "../../services/ContextSourceRegistry";
 import { isInsideReferenceRoot, ReferenceDocumentService } from "../../services/ReferenceDocumentService";
 import { isPathExcluded, PATH_CASE_INSENSITIVE } from "../../services/globMatch";
 import { PROTECTED_EXCLUDED_GLOBS } from "../../services/protectedGlobs";
-import { isExcludedByReferenceStatus, parseReferencePatterns, referenceQueryTerms, resolveReferenceContext } from "../../services/ReferenceContextResolver";
+import { isExcludedByReferenceStatus, matchesReferenceScope, parseReferencePatterns, referenceQueryTerms, resolveReferenceContext } from "../../services/ReferenceContextResolver";
 import { boundReferenceCatalog, type ReferenceCatalogItem, type ReferenceSearchRequest } from "../../services/ReferenceRetrieval";
 import { ReferenceContextError } from "../../shared/referenceContext";
 import { isReferenceTextPath, REFERENCE_TEXT_EXTENSIONS } from "../../shared/referenceFiles";
@@ -160,8 +160,15 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
     const document = await vscode.workspace.openTextDocument(vscode.Uri.file(file));
     await vscode.window.showTextDocument(document, { preview: true });
   }
-  /** fresh: rescan only when watchers may have missed changes for longer than the rescan interval. */
-  public async resolve(context: GuidanceContext, question: string, activePath?: string, fresh = false, search?: ReferenceSearchRequest): Promise<ReferenceExcerpt[]> {
+  private activeFileScope(activePath?: string): { relative: string; root?: string } {
+    if (!activePath || !path.isAbsolute(activePath)) return { relative: "" };
+    const root = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(activePath))?.uri.fsPath;
+    return { root, relative: root ? path.relative(root, activePath).replaceAll("\\", "/") : "" };
+  }
+  public async resolve(context: GuidanceContext, question: string, options: {
+    activePath?: string; fresh?: boolean; search?: ReferenceSearchRequest; verifiedLocal?: boolean;
+  } = {}): Promise<ReferenceExcerpt[]> {
+    const { activePath, fresh, search, verifiedLocal } = options;
     if (!vscode.workspace.isTrusted || !this.registry.list().some(source => source.enabled)) return [];
     await this.refresh(fresh && Date.now() - this.lastScanAt >= REFERENCE_FULL_RESCAN_INTERVAL_MS);
     const sources = this.registry.list();
@@ -170,17 +177,22 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
     // Legacy Skill-only catalogs initially contain metadata. Load the requested bundles
     // in one bounded scan, without changing the conversation's persistent selection.
     if (requestedSkills.length) await this.refresh(true, requestedSkills);
-    const uri = activePath && path.isAbsolute(activePath) ? vscode.Uri.file(activePath) : undefined;
-    const root = uri ? vscode.workspace.getWorkspaceFolder(uri) : undefined;
-    const relative = activePath && root ? path.relative(root.uri.fsPath, activePath).replaceAll("\\", "/") : "";
-    return resolveReferenceContext(this.registry.list(), this.documents, context, question, relative, root?.uri.fsPath, search?.documentIds, search?.queries);
+    const { relative, root } = this.activeFileScope(activePath);
+    const rank = (group: ContextSource[]) => resolveReferenceContext(group, this.documents, context, question,
+      relative, root, search?.documentIds, search?.queries);
+    const current = this.registry.list();
+    if (verifiedLocal) return rank(current);
+    // Keep withheld provenance, but never let it occupy a sendable excerpt slot.
+    return [...rank(current.filter(source => !source.localOnly)), ...rank(current.filter(source => source.localOnly))];
   }
-  public async catalog(context: GuidanceContext, question: string, verifiedLocal: boolean, maxChars: number): Promise<ReferenceCatalogItem[]> {
+  public async catalog(context: GuidanceContext, question: string, verifiedLocal: boolean, maxChars: number, activePath?: string): Promise<ReferenceCatalogItem[]> {
     if (!vscode.workspace.isTrusted) return [];
     await this.refresh();
     if (!vscode.workspace.isTrusted) return [];
     const terms = referenceQueryTerms(`${question}\n${context.additionalContext ?? ""}\n${context.activeFileLanguage ?? ""}`);
-    const sources = this.registry.list().filter(source => source.enabled && (verifiedLocal || !source.localOnly));
+    const { relative, root } = this.activeFileScope(activePath);
+    const sources = this.registry.list().filter(source => (verifiedLocal || !source.localOnly) &&
+      matchesReferenceScope(source, context.activeFileLanguage, relative, root));
     // Metadata can be confidential too. Never expose private paths or Skill descriptions to cloud models.
     const items = this.documents.filter(doc => sources.some(source => source.id === doc.sourceId && !source.alwaysInclude &&
       !source.selectedPaths.includes(doc.relativePath) && !isExcludedByReferenceStatus(source, doc, question, context.additionalContext) && (source.kind !== "skill" || doc.skill))).map(doc => {

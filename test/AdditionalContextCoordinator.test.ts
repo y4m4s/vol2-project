@@ -21,7 +21,8 @@ loader._load = (id, parent, isMain) => id === "vscode" ? {
   Uri: { file: fileUri, parse: (uri: string) => fileUri(fileURLToPath(uri)) },
   RelativePattern: class { constructor(public base: unknown, public pattern: unknown) {} },
   workspace: {
-    get isTrusted() { return trusted; }, workspaceFolders: [], getWorkspaceFolder: () => undefined,
+    get isTrusted() { return trusted; }, workspaceFolders: [], getWorkspaceFolder: (uri: { fsPath: string }) =>
+      workspaceRoots.filter(root => uri.fsPath.startsWith(root + path.sep)).map(root => ({ uri: fileUri(root) }))[0],
     onDidGrantWorkspaceTrust: () => ({ dispose() {} }), onDidChangeWorkspaceFolders: () => ({ dispose() {} }),
     createFileSystemWatcher: () => { watches++; return { dispose: () => { disposed++; },
       onDidChange: (fn: () => void) => { events.push(fn); return { dispose() {} }; },
@@ -33,6 +34,7 @@ const { AdditionalContextCoordinator } = require("../src/application/coordinator
 loader._load = originalLoad;
 
 const context: GuidanceContext = { referencedFiles: [], diagnosticsSummary: [], recentEditsSummary: [], relatedSymbols: [] };
+let workspaceRoots: string[] = [];
 async function setup(t: TestContext, localOnly = true) {
   openDialogs.splice(0);
   trusted = true; watches = 0; disposed = 0; events.splice(0);
@@ -51,6 +53,41 @@ async function setup(t: TestContext, localOnly = true) {
   return { root, coordinator, data, notifications: () => notifications };
 }
 
+test("catalog and excerpts apply the captured file's workspace root, path and language", async t => {
+  const h = await setup(t, false);
+  const otherRoot = path.join(h.root, "other");
+  workspaceRoots = [otherRoot, h.root];
+  t.after(() => { workspaceRoots = []; });
+  h.coordinator.activate(h.coordinator.sources().map(source => ({ ...source, kind: "rules", workspaceRoot: h.root,
+    appliesTo: ["src/**"], languages: ["typescript"] })));
+  for (const [root, file, language, expected] of [
+    [h.root, "src/app.ts", "typescript", 1], [otherRoot, "src/app.ts", "typescript", 0],
+    [h.root, "test/app.ts", "typescript", 0], [h.root, "src/app.py", "python", 0]
+  ] as const) {
+    const activePath = path.join(root, file);
+    const input = { ...context, activeFileLanguage: language, activeFilePath: file };
+    const catalog = await h.coordinator.catalog(input, "", false, 8000, activePath);
+    const excerpts = await h.coordinator.resolve(input, "", { activePath });
+    assert.equal(catalog.length, expected);
+    assert.equal(excerpts.length, expected);
+  }
+});
+
+test("withheld hits cannot displace eligible excerpts from the destination's search budget", async t => {
+  const h = await setup(t);
+  for (let i = 0; i < 5; i++) await fs.writeFile(path.join(h.root, `retry-${i}.md`), "# Retry TypeScript");
+  const [folder] = h.coordinator.sources();
+  h.coordinator.activate([folder, { ...folder, id: "shared", localOnly: false, directory: false,
+    uri: pathToFileURL(path.join(h.root, "guide.md")).href }]);
+  const question = "Retry TypeScript";
+  const local = await h.coordinator.resolve(context, question, { verifiedLocal: true });
+  assert.equal(local.length, 5);
+  assert.ok(local.every(doc => doc.localOnly));
+  const external = await h.coordinator.resolve(context, question, { verifiedLocal: false });
+  assert.equal(external.filter(doc => doc.localOnly).length, 5);
+  assert.deepEqual(external.filter(doc => !doc.localOnly).map(doc => doc.sourceId), ["shared"]);
+});
+
 test("ordinary retired ADRs are excluded from both AI catalogs and final retrieval", async t => {
   const h = await setup(t, false);
   await fs.mkdir(path.join(h.root, "adr"));
@@ -62,9 +99,9 @@ test("ordinary retired ADRs are excluded from both AI catalogs and final retriev
   const history = await h.coordinator.catalog(context, "TypeScriptの経緯", false, 8000);
   const old = history.find(item => item.path.endsWith("old.md"));
   assert.ok(old);
-  const requested = await h.coordinator.resolve(context, "TypeScript", undefined, false, { queries: ["history"], documentIds: [old.id] });
+  const requested = await h.coordinator.resolve(context, "TypeScript", { search: { queries: ["history"], documentIds: [old.id] } });
   assert.ok(!requested.some(item => item.path.endsWith("old.md")));
-  const historical = await h.coordinator.resolve(context, "TypeScriptの経緯", undefined, false, { queries: [], documentIds: [old.id] });
+  const historical = await h.coordinator.resolve(context, "TypeScriptの経緯", { search: { queries: [], documentIds: [old.id] } });
   assert.ok(historical.some(item => item.path.endsWith("old.md") && item.reason.includes("状態: superseded")));
   const withHistory = { ...context, additionalContext: "廃止済みADRも参照して過去の経緯を調べてください" };
   const contextualCatalog = await h.coordinator.catalog(withHistory, "TypeScriptの方針を説明して", false, 8000);
@@ -74,7 +111,7 @@ test("ordinary retired ADRs are excluded from both AI catalogs and final retriev
   const recoveryContext = { ...context, additionalContext: "TypeScriptの障害復旧を支援してください" };
   const recoveryCatalog = await h.coordinator.catalog(recoveryContext, "TypeScriptの復旧方法", false, 8000);
   assert.ok(!recoveryCatalog.some(item => item.id === old.id));
-  const recovery = await h.coordinator.resolve(recoveryContext, "TypeScriptの復旧方法", undefined, false, { queries: ["history"], documentIds: [old.id] });
+  const recovery = await h.coordinator.resolve(recoveryContext, "TypeScriptの復旧方法", { search: { queries: ["history"], documentIds: [old.id] } });
   assert.ok(!recovery.some(item => item.path.endsWith("old.md")));
 });
 
@@ -144,8 +181,8 @@ test("AI search queries survive long questions independently of ordinary query e
   const h = await setup(t);
   await fs.writeFile(path.join(h.root, "needle.md"), "UNIQUE_NEEDLE_FRAGMENT");
   const longQuestion = Array.from({ length: 90 }, (_, index) => `word${index}`).join(" ");
-  const selected = await h.coordinator.resolve(context, longQuestion, undefined, false,
-    { queries: ["UNIQUE_NEEDLE_FRAGMENT"], documentIds: [] });
+  const selected = await h.coordinator.resolve(context, longQuestion,
+    { search: { queries: ["UNIQUE_NEEDLE_FRAGMENT"], documentIds: [] } });
   assert.equal(selected.length, 1);
   assert.match(selected[0].text, /UNIQUE_NEEDLE_FRAGMENT/);
 });
@@ -205,7 +242,7 @@ test("nested Skill catalogs and per-request selection include bundled files with
   assert.ok(skill);
   assert.equal(skill.description, "Review TypeScript code");
   assert.equal(JSON.stringify(catalog).includes("NESTED_SKILL_STEPS"), false);
-  const selected = await h.coordinator.resolve(context, "RetryPolicy", undefined, false, { queries: ["RetryPolicy"], documentIds: [skill.id] });
+  const selected = await h.coordinator.resolve(context, "RetryPolicy", { search: { queries: ["RetryPolicy"], documentIds: [skill.id] } });
   assert.equal(selected.length, 2);
   assert.match(selected[1].text, /NESTED_REFERENCE_BODY/);
   await h.coordinator.validate(selected, h.coordinator.revision);
@@ -264,17 +301,17 @@ test("sending re-hashes only the selected files instead of rescanning every regi
   const originalScan = internals.service.scan.bind(internals.service);
   let scans = 0;
   internals.service.scan = async (...args: unknown[]) => { scans++; return originalScan(...args); };
-  const selected = await h.coordinator.resolve(context, "TypeScript", undefined, true), revision = h.coordinator.revision;
+  const selected = await h.coordinator.resolve(context, "TypeScript", { fresh: true }), revision = h.coordinator.revision;
   assert.equal(scans, 1);
   assert.deepEqual(selected.map(item => item.path), ["docs/guide.md"]);
-  await h.coordinator.resolve(context, "TypeScript", undefined, true);
+  await h.coordinator.resolve(context, "TypeScript", { fresh: true });
   await h.coordinator.validate(selected, revision);
   assert.equal(scans, 1, "fresh resolves within the interval and validation reuse the catalog");
   await fs.writeFile(path.join(h.root, "other.md"), "# Other\nchanged without a watcher event");
   await h.coordinator.validate(selected, revision);
   assert.equal(scans, 1, "unsent documents are not read before sending");
   internals.lastScanAt = 0;
-  await h.coordinator.resolve(context, "TypeScript", undefined, true);
+  await h.coordinator.resolve(context, "TypeScript", { fresh: true });
   assert.equal(scans, 2, "a stale catalog is rescanned to catch missed watcher events");
   const current = await h.coordinator.resolve(context, "TypeScript"), currentRevision = h.coordinator.revision;
   await fs.writeFile(path.join(h.root, "guide.md"), "# TypeScript\nEDITED");

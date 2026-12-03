@@ -93,6 +93,28 @@ test("引数なしの /compare は、習熟度の高い順（同点なら登録�
   assert.equal(selectComparisonLanguage(tie, "typescript"), "java");
 });
 
+test("/compare は言語IDと質問内の明示指定を自動選択より優先する", () => {
+  const known = profile({ knownLanguages: [{ languageId: "php", level: "advanced" }, { languageId: "python" }, { languageId: "c" }] });
+  for (const [prompt, expected] of [["c", "c"], ["C", "c"], ["Pythonと比べて教えて", "python"], ["Cと比べて教えて", "c"]]) {
+    const result = resolve({ profile: known, slashCommand: "compare", userPrompt: prompt });
+    assert.equal(result.action === "background" && result.background.compareLanguageId, expected);
+  }
+  for (const [prompt, expected] of [["php Pythonとの違いは？", "multiple_languages"], ["Rubyと比べて", "unregistered_language"],
+    ["TypeScriptと比べて", "same_as_target"]]) {
+    const result = resolve({ profile: known, slashCommand: "compare", userPrompt: prompt });
+    assert.equal(result.action === "notice" && result.reason, expected);
+  }
+});
+
+test("TSXではJSX要素を型引数とみなさず、型引数を伴う呼び出しは検出する", () => {
+  for (const [line, expected] of [["return <Button>OK</Button>;", false], ["const item = useState<Item>();", true]] as const) {
+    const evidence = { diagnostics: [], cursorLine: line };
+    assert.equal(suggestionStillApplies("typescriptreact", evidence, "generics", "型引数とは？"), expected);
+    const result = resolve({ profile: PHP_AND_PYTHON, slashCommand: "compare", activeLanguageId: "typescriptreact", evidence });
+    assert.equal(result.action === "background" && result.background.concept?.id === "generics", expected);
+  }
+});
+
 test("C21: /compare に未登録の言語を指定したら、差し替えずに登録を案内する", () => {
   const result = resolve({ slashCommand: "compare", userPrompt: "ruby" });
   assert.equal(result.action, "notice");
@@ -144,7 +166,7 @@ test("言語名の検出は単語の一部や拡張子を拾わない", () => {
   assert.equal(matchLanguageToken("C++"), "cpp");
   assert.equal(matchLanguageToken("C#"), "csharp");
   assert.equal(matchLanguageToken("Go"), "go");
-  assert.equal(matchLanguageToken("go"), undefined);
+  assert.equal(matchLanguageToken("go"), "go");
   assert.equal(matchLanguageToken("javascript"), "javascript");
   assert.deepEqual(detectExplicitComparison("JavaScriptでいう", "typescript").languageIds, ["javascript"]);
   assert.deepEqual(detectExplicitComparison("index.ts と Node.js を開いた", "python").languageIds, []);

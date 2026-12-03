@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import Module from "node:module";
+import * as path from "node:path";
 import test from "node:test";
 import { RequestPlanner } from "../src/services/RequestPlanner";
 import { reconcileRequestPlan } from "../src/services/RequestPlanTransmission";
@@ -52,6 +53,24 @@ test("reference previews search the same current question and hand-entered task 
   const plan = coordinator.getCurrentPlan(state);
   assert.equal(plan.previewInput, "現在の質問");
   assert.equal(plan.referenceDocuments?.[0].included, true);
+});
+
+test("preparing and externalizing a request retains the captured file for subsequent rule searches only in host state", () => {
+  const activeFilePath = path.resolve("src", "app.ts");
+  const context: GuidanceContext = { activeFilePath, activeFileLanguage: "typescript", referencedFiles: [],
+    diagnosticsSummary: [], recentEditsSummary: [], relatedSymbols: [] };
+  const settings = { excludedGlobs: [], protectedExcludedGlobs: [] } as unknown as NavigatorSettings;
+  const planner = new RequestPlanner();
+  const coordinator = new RequestPlanCoordinator({} as never, planner, { getSettings: () => settings } as never, {
+    getState: () => ({} as NavigatorSessionState), patchSession: () => {}, rememberSelectionContext: value => value,
+    getVisibleAdditionalContext: () => undefined, collectGuidanceContextForDepth: async () => context
+  });
+  const prepared = planner.prepareGuidanceRequest(context, { activeFilePath: "src/app.ts", diagnosticsSummary: [] }, settings, "manual");
+  const rerouted = coordinator.externalize(coordinator.externalize(prepared));
+  assert.equal(rerouted.referenceActiveFilePath, activeFilePath);
+  assert.equal(rerouted.context.activeFilePath, "app.ts");
+  assert.equal("referenceActiveFilePath" in rerouted.context, false);
+  assert.equal("referenceActiveFilePath" in rerouted.requestPlan, false);
 });
 loader._load = originalLoad;
 
