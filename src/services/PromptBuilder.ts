@@ -15,10 +15,11 @@ import { DEFAULT_MODEL_PROFILE } from "./ModelProfile";
 import type { ModelProfile, PromptDelimiter } from "./ModelProfile";
 import { contextExcerpt } from "./ContextExcerpt";
 import { languageReference } from "./LanguageReference";
+import { isExplicitComparison } from "./GuidanceResponsePolicy";
 import type { LearnerBackground } from "./ComparisonPolicy";
 import { PROFICIENCY_LABELS } from "../shared/learningProfile";
 
-export const GUIDANCE_POLICY_REVISION = "2026-09-15-context-numeric-v6";
+export const GUIDANCE_POLICY_REVISION = "2026-12-03-comparison-code-v7";
 
 /**
  * 助言リクエストのプロンプト組み立てを担う純粋ロジック。
@@ -97,7 +98,7 @@ export function buildGuidancePrompt(input: GuidancePromptInput, onBlock?: (categ
       : "Your default goal is to help the user think and move forward on their own.",
     "",
     ...buildGuidanceBlock(kind, assistanceDepth, modelProfile, delimiters, slashCommand, slashCommandScope,
-      Boolean(context.additionalContext?.trim())),
+      Boolean(context.additionalContext?.trim()), isExplicitComparison(input)),
     ...(modelProfile.languageReference ? [languageReference(context.activeFileLanguage,
       context.selectedText ?? context.activeFileExcerpt ?? "", userPrompt)] : [])
   ].join("\n");
@@ -306,7 +307,8 @@ function buildGuidanceBlock(
   delimiters: PromptDelimiters,
   slashCommand?: SlashCommand,
   slashCommandScope?: SlashCommandScope,
-  hasAdditionalContext = false
+  hasAdditionalContext = false,
+  explicitComparison = false
 ): string[] {
   const slashCommandLabel = slashCommand
     ? `/${slashCommand}${slashCommandScope === "deep" ? " deep" : ""}`
@@ -341,7 +343,10 @@ function buildGuidanceBlock(
     // 命令的・断定的な言い回しは避ける。
     "- Do not use commanding or declarative language ('Fix this', 'This is wrong', 'You should...').",
     // 手動相談は短い学習例だけ許可し、自動助言では完成コードの先回りを防ぐ。
-    kind === "always" || slashCommand !== undefined
+    explicitComparison
+      // 比較の説明は、2つの言語の短い断片を並べることがある（GuidanceResponsePolicy の上限と揃える）。
+      ? "- At most two short code examples are allowed, one per compared language, each in its own fenced block of at most 20 lines; no complete solution unless requested."
+      : kind === "always" || slashCommand !== undefined
       ? "- Do not output implementation code unless the user explicitly asks for code. Mermaid diagrams are allowed for /flow."
       : "- One short code example is allowed; no complete solution unless requested. Mermaid is allowed for /flow.",
     // 具体的な場所・関数・変数・ロジックの流れを示して、注意を向ける。

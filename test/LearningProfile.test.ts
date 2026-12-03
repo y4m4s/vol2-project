@@ -104,6 +104,18 @@ test("背景があるときだけ、言語1つの名前と習熟度を送る", (
   assert.match(prompt, /never claim equivalence from similar syntax alone/);
 });
 
+test("明示的な比較のときだけ、言語ごとに1つの短いコード例を許す指示にする", () => {
+  const two = /At most two short code examples are allowed, one per compared language/;
+  const build = (source: LearnerBackground["source"], slashCommand?: "compare") =>
+    buildGuidancePrompt({ kind: "manual", context, userPrompt: "?", slashCommand, learnerBackground: { ...background, source } });
+  for (const prompt of [build("question"), build("chip"), build("command", "compare"), build("auto", "compare")]) {
+    assert.match(prompt, two);
+    assert.doesNotMatch(prompt, /Do not output implementation code unless|One short code example is allowed/);
+  }
+  assert.match(build("inline"), /One short code example is allowed/);
+  assert.doesNotMatch(buildGuidancePrompt({ kind: "always", context, learnerBackground: { ...background, source: "inline" } }), two);
+});
+
 test("入力予算に収まらない背景は途中で切らずに丸ごと省く", () => {
   const input = { kind: "manual" as const, context, userPrompt: "?" };
   // 背景なしのプロンプトがちょうど収まる予算にすると、任意情報の背景は入らない。

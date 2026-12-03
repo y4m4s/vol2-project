@@ -2,6 +2,7 @@ import type { AutomaticGuidanceFocus, AutomaticGuidanceObservation, GuidanceCont
 import { repeatsExistingCallProposal } from "./AutomaticAdviceGrounding";
 import { parseAutomaticFocus } from "../shared/automaticGuidance";
 import { MAX_GUIDANCE_RESPONSE_CHARS } from "./AiRequestPolicy";
+import type { LearnerBackground } from "./ComparisonPolicy";
 
 export type GuidanceResponseValidation =
   | { ok: true; outcome: "advice"; text: string; normalized: boolean; focus?: AutomaticGuidanceFocus }
@@ -28,6 +29,17 @@ export interface GuidanceResponseValidationOptions {
   kind?: GuidanceKind;
   allowImplementationCode?: boolean;
   automaticCurrentCode?: readonly string[];
+  /** 既知言語との比較を明示的に求めた相談。2つの言語の短い断片を並べられる */
+  explicitComparison?: boolean;
+}
+
+/** 既知言語との比較を明示的に求めた相談か（助言に短く含める inline と自動助言は含めない）。 */
+export function isExplicitComparison(input: {
+  kind: GuidanceKind; slashCommand?: SlashCommand; learnerBackground?: LearnerBackground;
+}): boolean {
+  if (input.kind === "always") return false;
+  return input.slashCommand === "compare" ||
+    (input.slashCommand === undefined && input.learnerBackground !== undefined && input.learnerBackground.source !== "inline");
 }
 
 export type GuidanceEnvelopeIssue =
@@ -57,10 +69,12 @@ export interface GuidanceEnvelopeDiagnostic {
 
 export function guidanceResponseValidationOptions(input: {
   kind: GuidanceKind; userPrompt?: string; context: GuidanceContext; automaticObservation?: AutomaticGuidanceObservation;
+  slashCommand?: SlashCommand; learnerBackground?: LearnerBackground;
 }): GuidanceResponseValidationOptions {
   const allowImplementationCode = userExplicitlyRequestedImplementationCode(input.userPrompt);
   return {
     kind: input.kind, allowImplementationCode,
+    ...(isExplicitComparison(input) ? { explicitComparison: true } : {}),
     ...(input.kind === "always" && input.context.additionalContext?.trim() && !allowImplementationCode
       ? { automaticCurrentCode: [input.context.activeFileExcerpt,
           input.automaticObservation?.cursorExcerpt?.replaceAll("<<<NAVICOM_CURSOR>>>", "")]
@@ -73,6 +87,7 @@ const MERMAID_OPENING_FENCE = /^[ \t]*```[ \t]*mermaid[ \t]*$/gim;
 const MERMAID_BLOCK = /^[ \t]*```[ \t]*mermaid[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```[ \t]*$/gim;
 const FLOWCHART_START = /^flowchart\s+TD\b/;
 const COMMANDING_LANGUAGE = /(?:^|\n)\s*(?:[-*]\s*)?(?:必ず|今すぐ)?\s*(?:修正|変更|削除|追加|置換)(?:してください|しなければなりません|すべきです)/m;
+const SHORT_COMPARISON_CODE_MAX_BLOCKS = 2;
 const SHORT_MANUAL_CODE_MAX_LINES = 20;
 const SHORT_MANUAL_CODE_MAX_CHARS = 1_000;
 
@@ -114,7 +129,9 @@ export function validateGuidanceResponse(
     && hasDisallowedCodeFence(
       text,
       slashCommand === "flow",
-      slashCommand === undefined && (options.kind === "manual" || options.kind === "context")
+      options.explicitComparison
+        ? SHORT_COMPARISON_CODE_MAX_BLOCKS
+        : slashCommand === undefined && (options.kind === "manual" || options.kind === "context") ? 1 : 0
     )
   ) {
     return { ok: false, reason: "implementationCodeNotRequested" };
@@ -259,19 +276,49 @@ function parseEnvelope(rawText: string, automatic: boolean):
   }
 }
 
+// 「エラーコード」「レコード」「デコード」など、実装のコードではない語を除く。
+const JA_CODE_NOUN = "(?:(?<!レ|デ|エン|バー|キー|エラー|終了|文字|ステータス|診断|戻り|リターン|QR|カラー)コード(?:例|全体|全文|(?:の(?:例|サンプル|全体|全文|続き|修正版|修正例|完成形)))?|スニペット|実装例|サンプルコード)";
+// 依頼で終わる「〜て」。書いた・書いている・書いてみた・書いてもいい、などの説明や報告は含めない。
+const JA_REQUEST_END = "(?:ください|下さい|ちょうだい|頂戴|ほしい(?!わけ)|欲しい(?!わけ)|くれ(?:$|[。!?\\s]|ます|ません|る[?]|ない(?:$|[?か]|です|でしょう))|もら(?:え(?:ます|ません|る[?]|ると|ない(?:$|[?か]|です|でしょう))|いたい|って(?:も)?(?:いい|良い|よろしい))|いただ(?:け(?:ます|ません|る[?]|ると|ない(?:$|[?か]|です|でしょう))|きたい)|頂(?:け(?:ます|ません|る[?]|ると|ない(?:$|[?か]|です|でしょう))|きたい)|お願い)";
+// 「〜て」の直後で文が終わるか、依頼の語が続く。別の依頼が続く文は、「書いて、説明もしてください」のように
+// そのコードの説明を頼むものだけ含める（「書いて、動かしたらエラーが出たので教えて」は報告）。
+const JA_REQUEST_TAIL = `(?:$|[。!?\\n]|[ねよ](?:$|[。!?\\n])|${JA_REQUEST_END}|、?(?:説明|解説)も?して(?:$|[。!?\\n]|${JA_REQUEST_END}))`;
+const JA_OUTPUT_VERB = "(?:書いて|書き直して|(?<![図指明暗表])示して|見せて|提示して|出力して|出して|生成して|作成して|作って|実装して|載せて)(?:みて|みせて)?";
+const JA_CODE_REQUESTS = [
+  // コードを書いて（ください）。「このコードを読んで要点を示して」のように別の目的語を挟むものは除く。
+  new RegExp(`${JA_CODE_NOUN}(?:を|も|だけ|まで|で)?[^をがはの、。!?\\n]{0,12}?${JA_OUTPUT_VERB}${JA_REQUEST_TAIL}`),
+  // コードを提示、コードの提示をお願いします（「このコードの出力」は実行結果の話なので、の＋名詞だけでは数えない）
+  new RegExp(`${JA_CODE_NOUN}(?:を(?:提示|出力|生成|作成|実装)(?:$|[。!?\\n])|[をの](?:提示|出力|生成|作成|実装)を?(?:お願い|希望))`),
+  // コードに直して、コードにして
+  new RegExp(`${JA_CODE_NOUN}に(?:して|直して|書き直して|起こして)${JA_REQUEST_TAIL}`),
+  // コード（例）をください、コード例をお願いします
+  new RegExp(`${JA_CODE_NOUN}(?:を|が|も)?(?:全部|すべて)?(?:ください|下さい|ちょうだい|頂戴|ほしい(?!わけ)|欲しい(?!わけ)|お願い)`),
+  // 修正後のコードを教えて。「このコードを教えて」は今あるコードの説明の依頼なので除く。
+  new RegExp(`(?<!この|その|あの|上の|下の|ここの)${JA_CODE_NOUN}(?:を|も)教えて${JA_REQUEST_TAIL}`),
+  new RegExp(`実装(?:して${JA_REQUEST_TAIL}|を?お願い)`)
+];
+const EN_CODE_NOUN = "(?:code|snippet|implementation)";
+const EN_CODE_REQUESTS = [
+  new RegExp(`(?:^|[,;:]\\s*|\\b(?:please|can you|could you|would you|will you|want you to|like you to|and|then|just)\\s+)(?:write|show|provide|generate|create|implement|give)\\s+(?:(?!(?:what|how|why|where|when|which|whether|if|this|that|these|those|my|on|of|about|in|from|to|for|with)\\b)[\\w'-]+\\s+){0,6}?${EN_CODE_NOUN}\\b(?!\\s+review)`, "i"),
+  new RegExp(`\\b${EN_CODE_NOUN}(?:\\s+(?:example|sample))?,?\\s+please\\b`, "i"),
+  new RegExp(`\\b(?:need|want|like)\\s+(?:(?:a|an|the|some|short|full|complete|working|sample)\\s+){0,3}${EN_CODE_NOUN}\\b(?!\\s+to\\b)`, "i")
+];
+const JA_NOT_A_REQUEST = /(?:ください|ほしい|欲しい)、?(?:とは|と言|という|わけでは|のでは|では(?:な|あり))/;
+const EN_NOT_A_REQUEST = /\b(?:don'?t|do not|without|rather than|instead of|never|no (?:\w+ )?code|not (?:\w+ )?code)\b/i;
+
+/**
+ * ユーザーが実装コードの出力を頼んだか。コードへの言及（「このコードの意味を教えてください」）や
+ * 拒否（「コードは見せないで」）では許可しない。誤って許可すると、答えを代行しないための検査が外れる。
+ */
 export function userExplicitlyRequestedImplementationCode(userPrompt?: string): boolean {
   if (!userPrompt?.trim()) return false;
-  const prompt = userPrompt.normalize("NFKC");
-  return [
-    /(?:コード|スニペット|実装例|サンプルコード).{0,16}(?:書(?:い|く)|示(?:し|す)|見せ|提示|出力|生成|作成|作って|実装|ください|ほしい|欲しい)/,
-    /(?:書(?:い|く)|示(?:し|す)|見せ|提示|出力|生成|作成|実装).{0,16}(?:コード|スニペット|実装例|サンプルコード)/,
-    /実装(?:して|してください|をお願い)/,
-    /\b(?:write|show|provide|generate|create|implement)\b.{0,40}\b(?:code|snippet|implementation)\b/i,
-    /\b(?:code|snippet|implementation)\b.{0,40}\b(?:please|example)\b/i
-  ].some((pattern) => pattern.test(prompt));
+  const sentences = userPrompt.normalize("NFKC").split(/(?<=[。!?\n])|(?<=\.)\s+/).map((item) => item.trim()).filter(Boolean);
+  return sentences.some((sentence) =>
+    (!JA_NOT_A_REQUEST.test(sentence) && JA_CODE_REQUESTS.some((pattern) => pattern.test(sentence))) ||
+    (!EN_NOT_A_REQUEST.test(sentence) && EN_CODE_REQUESTS.some((pattern) => pattern.test(sentence))));
 }
 
-function hasDisallowedCodeFence(text: string, allowMermaid: boolean, allowShortManualCode: boolean): boolean {
+function hasDisallowedCodeFence(text: string, allowMermaid: boolean, maxShortCodeBlocks: number): boolean {
   let openingLanguage: string | undefined;
   let codeLines: string[] = [];
   let codeBlockCount = 0;
@@ -302,7 +349,7 @@ function hasDisallowedCodeFence(text: string, allowMermaid: boolean, allowShortM
       codeLines = [];
       continue;
     }
-    if (!allowShortManualCode || codeBlockCount > 1 || codeLines.length > SHORT_MANUAL_CODE_MAX_LINES
+    if (codeBlockCount > maxShortCodeBlocks || codeLines.length > SHORT_MANUAL_CODE_MAX_LINES
       || codeLines.join("\n").length > SHORT_MANUAL_CODE_MAX_CHARS) {
       return true;
     }

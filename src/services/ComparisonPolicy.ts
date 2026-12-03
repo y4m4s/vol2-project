@@ -163,6 +163,32 @@ export function findLanguageMentions(text: string): LanguageMention[] {
   return mentions.sort((a, b) => a.start - b.start);
 }
 
+// 単独の「C」は、案C・変数C・型パラメータ C など言語以外の名前でもよく使うため、別名には入れない。
+// 次の位置にあるときだけ C 言語とみなす。
+const BARE_C = new RegExp(`(?<![${WORD_BEFORE}])C(?![${WORD_AFTER}])`, "g");
+const LANGUAGE_JOINER = /^\s*(?:と|や|・|、|vs\.?)\s*$/i;
+
+/** 質問文の単独の「C」のうち、C 言語を指すと判断できるもの。 */
+function findBareCMentions(text: string, mentions: readonly LanguageMention[]): LanguageMention[] {
+  const found: LanguageMention[] = [];
+  for (const match of text.matchAll(BARE_C)) {
+    const start = match.index;
+    const end = start + 1;
+    // 「C案」「Cクラス」や「C:」で始まるパスのように、名詞やパスが直接続くものは言語名ではない。
+    if (/^[\p{Script=Han}\p{Script=Katakana}:]/u.test(text.slice(end))) continue;
+    const before = text.slice(0, start);
+    // 「案C」「変数 C」「AとBとC」を除く。文頭・句読点・助詞の後で、1文字の列挙の続きでないこと。
+    const standsAlone = /(?:^|[。、，,.!！?？「『（()をはがもで])\s*$/.test(before) &&
+      !/(?<![A-Za-z])[A-Z]\s*[、，,]\s*$/.test(before);
+    const follows = mentions.some((item) => item.end <= start && LANGUAGE_JOINER.test(text.slice(item.end, start)));
+    const precedes = mentions.some((item) => item.start >= end && LANGUAGE_JOINER.test(text.slice(end, item.start)));
+    if (follows || (standsAlone && (precedes || COMPARISON_PHRASE.test(text.slice(end))))) {
+      found.push({ languageId: "c", start, end });
+    }
+  }
+  return found;
+}
+
 /**
  * 回答が比較に使う言語へ言及したか（比較を実際に提示したかの判定）。
  * 別名に加えて表示名（「C」など）も数えるが、別の語の一部（JavaScript の Java、CSS の C、Google の Go）は数えない。
@@ -189,7 +215,8 @@ export function detectExplicitComparison(text: string, targetLanguageId?: Langua
   explicit: boolean;
   languageIds: LanguageFamilyId[];
 } {
-  const mentions = findLanguageMentions(text);
+  const named = findLanguageMentions(text);
+  const mentions = [...named, ...findBareCMentions(text, named)].sort((a, b) => a.start - b.start);
   const explicit = mentions.some((mention) =>
     COMPARISON_PHRASE.test(text.slice(mention.end)));
   const languageIds: LanguageFamilyId[] = [];

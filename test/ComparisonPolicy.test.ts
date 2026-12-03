@@ -369,3 +369,33 @@ test("回答が比較言語に言及したかは、別の語の一部を数え�
   assert.equal(mentionsLanguage("phpでは ?? 演算子があります。", "php"), true);
   assert.equal(mentionsLanguage("app.py を開いてください。", "python"), false);
 });
+
+test("言語以外の名前に使われた「C」をC言語とみなさない", () => {
+  const withC = profile({ knownLanguages: [{ languageId: "php", level: "advanced" }, { languageId: "c" }] });
+  for (const known of [PHP_ONLY, withC]) {
+    for (const userPrompt of ["PHPでいうと、パターンCはどれに近い？", "PHPでいうと C:\\app\\index.php の処理は？",
+      "PHPでいう連想配列 Map<K, C> は？", "手順A・B・C を PHPと比べて", "手順A、B、C をPHPと比べて"]) {
+      const result = resolve({ profile: known, userPrompt });
+      assert.equal(result.action === "background" && result.background.compareLanguageId, "php", userPrompt);
+    }
+    for (const userPrompt of ["変数Cの違いを説明して", "案Cと比べてどちらがよい？", "変数 C の違いは？", "AとBとCの違いは？", "C案との違いは？"]) {
+      assert.equal(resolve({ profile: known, userPrompt }).action, "none", userPrompt);
+    }
+    const fixed = resolve({ profile: known, slashCommand: "compare", userPrompt: "php 案Cとの違いは" });
+    assert.equal(fixed.action === "background" && fixed.background.compareLanguageId, "php");
+    const auto = resolve({ profile: known, slashCommand: "compare", userPrompt: "クラスAとクラスCの違い" });
+    assert.equal(auto.action === "background" && auto.background.source, "auto");
+  }
+});
+
+test("C言語を指す単独の「C」は比較の指定として認識する", () => {
+  const withC = profile({ knownLanguages: [{ languageId: "php", level: "advanced" }, { languageId: "c" }] });
+  for (const userPrompt of ["Cでいうと何？", "これはCでいうと何？", "このポインタは C でいうと？", "ポインタをCと比べて",
+    "教えて。Cのような書き方は？", "TypeScriptとCの違いは？", "CとTypeScriptの違いは？", "TypeScript vs C", "C言語と比べて"]) {
+    const result = resolve({ profile: withC, userPrompt });
+    assert.equal(result.action === "background" && result.background.compareLanguageId, "c", userPrompt);
+  }
+  assert.equal(resolve({ profile: withC, userPrompt: "PHPとCの違いは？" }).action, "none");
+  // 未登録の C を指定した質問に、別の言語の背景を混ぜない。
+  assert.equal(resolve({ userPrompt: "Cと比べて教えて" }).action, "none");
+});

@@ -65,7 +65,7 @@ export const LANGUAGE_CATALOG = {
   java: { label: "Java", vscodeIds: ["java"], aliases: ["Java"] },
   csharp: { label: "C#", vscodeIds: ["csharp"], aliases: ["C#", "csharp", "シーシャープ"] },
   cpp: { label: "C++", vscodeIds: ["cpp"], aliases: ["C++", "cpp"] },
-  c: { label: "C", vscodeIds: ["c"], aliases: ["C言語"], caseSensitiveAliases: ["C"] },
+  c: { label: "C", vscodeIds: ["c"], aliases: ["C言語"] },
   go: { label: "Go", vscodeIds: ["go"], aliases: ["Golang", "Go言語"], caseSensitiveAliases: ["Go"] },
   rust: { label: "Rust", vscodeIds: ["rust"], aliases: ["Rust"] },
   ruby: { label: "Ruby", vscodeIds: ["ruby"], aliases: ["Ruby", "ルビー"] },

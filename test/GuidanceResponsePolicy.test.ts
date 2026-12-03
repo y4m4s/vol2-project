@@ -4,6 +4,7 @@ import {
   buildGuidanceFormatRepairPrompt,
   diagnoseGuidanceEnvelope,
   guidanceResponseValidationOptions,
+  isExplicitComparison,
   userExplicitlyRequestedImplementationCode,
   validateGuidanceResponse
 } from "../src/services/GuidanceResponsePolicy";
@@ -296,4 +297,185 @@ test("コードへの言及だけでは実装コード出力を許可しない",
   assert.equal(userExplicitlyRequestedImplementationCode("コードを修正して書いてください"), true);
   assert.equal(userExplicitlyRequestedImplementationCode("Please provide a code example"), true);
   assert.equal(userExplicitlyRequestedImplementationCode("Explain what this code does"), false);
+});
+
+test("コードの出力を頼んだ質問だけを実装コードの依頼とみなす", () => {
+  for (const prompt of [
+    "コードを書いて",
+    "コードを書いてください",
+    "コード書いてよ",
+    "解答コードを提示",
+    "コードの提示をお願いします",
+    "コードを書いて頂けると助かります",
+    "コードを見せてください",
+    "コードを見せて",
+    "実装コードを出力してください",
+    "実装例を示してください",
+    "サンプルコードをください",
+    "コード例をください",
+    "コードください",
+    "コードを教えて",
+    "修正後のコードを教えてください",
+    "コードを修正して書いてください",
+    "修正したコードを提示してほしい",
+    "実装してください",
+    "実装をお願いします",
+    "コードにしてください",
+    "このコードを修正したコードを見せて",
+    "答えのコードを見せてもらえますか？",
+    "コードを全部書いて。",
+    "コードで示してください",
+    "コードを生成してくれますか",
+    "スニペットをお願いします",
+    "完成コードを書いてほしいです",
+    "TypeScriptのコードで書いて",
+    "コードを書いてもらえないでしょうか",
+    "実装コードを書いてくれる？",
+    "コードも書いてくれない？",
+    "具体的なコードを書いてみせて",
+    "コードを書いて説明してください",
+    "コードを例示してください",
+    "コードを書いてほしいんだけど",
+    "コードを見せてもらっていいですか",
+    "コードを書いてみてください",
+    "コードを作って！",
+    "コードお願いします",
+    "コードの例を見せて",
+    "コード全体を見せて",
+    "コードを実装してください",
+    "関数を実装して",
+    "この関数を実装してほしい",
+    "修正コードを出して",
+    "実装方法のコードを書いて",
+    "Please provide a code example",
+    "Write the code",
+    "Can you write the code for me?",
+    "Show me the code",
+    "code example please",
+    "give me the full implementation",
+    "I want the code",
+    "Please show me working code for this",
+    "generate code",
+    "Please write code that sorts this list"
+  ]) assert.equal(userExplicitlyRequestedImplementationCode(prompt), true, prompt);
+});
+
+test("コードについての質問・報告・拒否では実装コードを許可しない", () => {
+  for (const prompt of [
+    "このコードの意味を教えてください",
+    "このコードの出力は？",
+    "コードを書いてよいか迷っています",
+    "このコードのどこが悪いか教えてください",
+    "コードを書いた意図を整理したい",
+    "このコードを作成した人の考えは？",
+    "エラーの原因を示してこのコードを読むヒントをください",
+    "コードは見せないで、ヒントだけください",
+    "コードを書かずに考え方だけ教えて",
+    "ヒントをください",
+    "コードを書かないでください",
+    "Why does this code not work? please explain",
+    "このコードをレビューしてください",
+    "コードレビューをください",
+    "答えのコードは出さないでください",
+    "答えを全部教えて",
+    "エラーコードを教えて",
+    "終了コードを教えてください",
+    "ステータスコードを教えて",
+    "レコードを作成して",
+    "コードを書いていますが、うまくいきません",
+    "コードを書いてみましたが動きません、教えてください",
+    "コードを書いてもいいですか",
+    "このコードを教えて",
+    "このコードの問題点を教えて",
+    "Explain what this code does",
+    "このコードを読んで要点を示してください",
+    "コードを実装してみたけど、ヒントをください",
+    "実装してみたのですが動きません",
+    "実装していますがヒントをください",
+    "実装して動かしたらエラーになりました。教えてください",
+    "コードを書いてから、レビューをお願いしたい",
+    "コードを見せてもらう必要はありません",
+    "コードを書いてほしくない",
+    "コードを書いてほしいわけではありません",
+    "コードを書いてください、とは言っていません",
+    "コードを見せてくれなくていいです",
+    "コードを書いて、動かしたらエラーが出ました。",
+    "コードを書いて、エラーが出たので原因を教えてください",
+    "コードを書いてくださいではなくヒントがほしい",
+    "Don't write the code",
+    "Do not show me code, just give hints",
+    "Can you show me what this code does?",
+    "Please explain this code",
+    "show me how this code works",
+    "I want code to run faster",
+    "without code please",
+    "What does the code do",
+    "No code please",
+    "Please give me a hint about this code",
+    "Please give feedback on my code",
+    "Show me the bug in this code",
+    "Please give me a code review",
+    "Can you write a summary of the code?",
+    "provide hints, not code",
+    "Please never write code",
+    "文字コードにして",
+    "コードを図示してください",
+    "コードを指示してください",
+    "コードの書き方のヒントを示してください",
+    "コードの誤りを示してください",
+    "コードは出力しないで考え方を教えてください",
+    "このコードを実行して結果を教えて",
+    "コードがほしいのではありません",
+    "コード不要です。考え方をお願い",
+    "コードよりヒントがほしい",
+    "このコードで実装してもいい？",
+    "なぜこのように実装しているのか教えて",
+    "実装しているコードの意図を教えて",
+    "コードを読みやすくするヒントをください",
+    "コードなしで教えてください",
+    "コードを見てください",
+    "コードを書いてくれなくていいので、ヒントをください",
+    "このコードを貼ってあるのでヒントをください",
+    "このコードを貼って、ヒントをください"
+  ]) assert.equal(userExplicitlyRequestedImplementationCode(prompt), false, prompt);
+});
+
+test("コードについての質問への長いコードは検査で止める", () => {
+  const context = { referencedFiles: [], diagnosticsSummary: [], recentEditsSummary: [], relatedSymbols: [] };
+  const long = advice("答えです。\n```ts\n" + Array(300).fill("line").join("\n") + "\n" + "```");
+  const validate = (userPrompt: string) => validateGuidanceResponse(undefined, long,
+    guidanceResponseValidationOptions({ kind: "manual", userPrompt, context }));
+  for (const prompt of ["このコードのどこが悪いか教えてください", "コードを書かずに考え方だけ教えて"]) {
+    assert.deepEqual(validate(prompt), { ok: false, reason: "implementationCodeNotRequested" }, prompt);
+  }
+  assert.equal(validate("修正後のコードを見せてください").ok, true);
+});
+
+test("明示的な比較では、2つの言語の短いコード例を許可する", () => {
+  const context = { referencedFiles: [], diagnosticsSummary: [], recentEditsSummary: [], relatedSymbols: [] };
+  type Source = "question" | "command" | "auto" | "chip" | "inline";
+  const block = (code: string) => "```" + "php\n" + code + "\n" + "```" + "\n";
+  const validate = (text: string, slashCommand: "compare" | "hint" | undefined, source: Source | undefined,
+    kind: "manual" | "context" | "always" = "manual") =>
+    validateGuidanceResponse(slashCommand,
+      kind === "always" ? JSON.stringify({ kind: "advice", focus: "continue", text }) : advice(text),
+      guidanceResponseValidationOptions({
+        kind, context, userPrompt: "PHPと比べてこの関数を説明して", slashCommand,
+        ...(source ? { learnerBackground: { targetLanguageLabel: "TypeScript", compareLanguageId: "php", compareLanguageLabel: "PHP", source } } : {})
+      })).ok;
+  const two = "対応する書き方です。\n" + block("$n = 1;") + block("$m = 2;");
+  for (const source of ["command", "auto"] as const) {
+    for (const kind of ["manual", "context"] as const) assert.equal(validate(two, "compare", source, kind), true);
+  }
+  for (const source of ["question", "chip"] as const) assert.equal(validate(two, undefined, source), true);
+  // 比較を求めていない相談・自動助言・他のコマンドの上限は変えない。
+  assert.equal(validate(two, undefined, undefined), false);
+  assert.equal(validate(two, undefined, "inline"), false);
+  assert.equal(validate(two, "hint", undefined), false);
+  assert.equal(validate(two, undefined, "inline", "always"), false);
+  // 比較でも、3つ目のブロックと長いコードは許可しない。
+  assert.equal(validate(two + block("$x = 3;"), "compare", "command"), false);
+  assert.equal(validate(block(Array(21).fill("$x;").join("\n")), "compare", "command"), false);
+  assert.equal(validate(block("x".repeat(1001)), "compare", "command"), false);
+  assert.equal(isExplicitComparison({ kind: "always", slashCommand: "compare" }), false);
 });
