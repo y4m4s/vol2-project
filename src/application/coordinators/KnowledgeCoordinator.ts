@@ -14,6 +14,8 @@ import {
 export interface KnowledgeCoordinatorHost {
   getState(): NavigatorSessionState;
   prepareHistory(entries: ConversationEntry[], streamId?: string): Promise<ConversationEntry[]>;
+  /** 記録に残す送信区分を付けた履歴。取り消しの記録を読めないだけの制限を含めない。 */
+  getConfirmedHistory(entries: ConversationEntry[], streamId?: string): ConversationEntry[];
   patchSession(partial: Partial<NavigatorSessionState>): void;
   getCurrentModelLabel(): string | undefined;
   getGuidanceContext(entryId: string): GuidanceContext | undefined;
@@ -127,7 +129,9 @@ export class KnowledgeCoordinator {
         return;
       }
       // 古い発言の資料も後の回答へ引き継がれる。
-      const localReferences = history.filter(entry => entry.transmissionClass !== "excluded" && hasLocalOnlyReference(entry));
+      const isSendableLocalReference = (entry: ConversationEntry) => entry.transmissionClass !== "excluded" && hasLocalOnlyReference(entry);
+      const localReferences = history.filter(isSendableLocalReference);
+      const confirmedReferences = this.host.getConfirmedHistory(state.conversationHistory, state.activeConversationStreamId).filter(isSendableLocalReference);
       const model = this.connectionService.getConnectedModel();
       try { assertConversationDestination([...conversation, ...localReferences], conversationDestination(model)); }
       catch (error) {
@@ -156,7 +160,7 @@ export class KnowledgeCoordinator {
         body: draftResult.draft.body,
         sourceAdviceId: source.id,
         localOnly: conversation.some(isLocalOnlyConversationEntry),
-        referenceLocalOnly: localReferences.length > 0,
+        referenceLocalOnly: confirmedReferences.length > 0,
         referenceSourceIds: [...new Set(state.conversationHistory.flatMap(entry =>
           entry.requestPlan?.referenceSourceIds ?? entry.requestPlan?.referenceDocuments?.map(doc => doc.sourceId) ?? []))],
         providerId: model?.providerId,

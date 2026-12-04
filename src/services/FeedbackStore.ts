@@ -364,7 +364,7 @@ export class FeedbackStore implements vscode.Disposable {
   }
 
   /** 他ウィンドウの保存を取り込んでから変更する。失敗した変更はメモリにも残さない。 */
-  private mutate<T>(task: () => Promise<T>): Promise<T> {
+  private mutate<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     return this.mutationQueue.run(() => withDatabaseFileLock(this.dbUri, async () => {
       if (this.dbUri) {
         const current = this.getDb();
@@ -382,10 +382,10 @@ export class FeedbackStore implements vscode.Disposable {
 
         throw error;
       }
-    }));
+    }, signal));
   }
 
-  public refresh(): Promise<void> { return this.mutate(async () => {}); }
+  public refresh(signal?: AbortSignal): Promise<void> { return this.mutate(async () => {}, signal); }
 
   private async persist(): Promise<void> {
     if (!this.dbUri) {

@@ -275,7 +275,7 @@ export class KnowledgeStore implements vscode.Disposable {
 
   /** 許可を取り消した添付か。データベースを読めない間は判断できないため undefined。 */
   public isReferenceSourceRevoked(sourceId: string): boolean | undefined {
-    if (!this.db || !this.revocationsReadable) return undefined;
+    if (!this.db || !this.permissionsReadable) return undefined;
     if (!this.cachedRevocations) {
       const stmt = this.db.prepare("SELECT source_id FROM revoked_reference_sources");
       const ids = new Set<string>();
@@ -490,7 +490,7 @@ export class KnowledgeStore implements vscode.Disposable {
   }
 
   /** 他ウィンドウの保存を取り込んでから変更する。失敗した変更はメモリにも残さない。 */
-  private mutate<T>(task: () => Promise<T>): Promise<T> {
+  private mutate<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     return this.mutationQueue.run(() => withDatabaseFileLock(this.dbUri, async () => {
       if (this.dbUri) {
         const current = this.getDb();
@@ -511,16 +511,20 @@ export class KnowledgeStore implements vscode.Disposable {
         this.invalidateCache();
         throw error;
       }
-    }));
+    }, signal));
   }
 
-  public async refresh(): Promise<void> {
+  /** 取り消しの記録を読めるか。最後の読み直しに失敗してから、次に読み込めるまでは false。 */
+  public get permissionsReadable(): boolean { return Boolean(this.db) && this.revocationsReadable; }
+
+  public async refresh(signal?: AbortSignal): Promise<void> {
     try {
-      await this.mutate(async () => {});
+      await this.mutate(async () => {}, signal);
       this.revocationsReadable = true;
     } catch (error) {
       // The previous in-memory database may predate a revocation in another window.
-      this.revocationsReadable = false;
+      // A cancelled wait read nothing; its caller sends nothing, and the next request reads again.
+      if (!signal?.aborted) this.revocationsReadable = false;
       throw error;
     }
   }

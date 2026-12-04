@@ -145,6 +145,10 @@ interface StoredStuckSuggestion {
   comparison?: ComparisonSuggestionCandidate;
 }
 
+function hasReferenceProvenance(entries: readonly ConversationEntry[]): boolean {
+  return entries.some(entry => entry.requestPlan?.referenceSourceIds?.length || entry.requestPlan?.referenceDocuments?.length);
+}
+
 function struggleObservation(topic: StuckTopicSnapshot): NonNullable<AutomaticGuidanceObservation["struggle"]> {
   return {
     level: "likely",
@@ -165,6 +169,8 @@ export class NavigatorController implements vscode.Disposable {
   private readonly conversationCoordinator: ConversationCoordinator;
   private readonly navigationCoordinator: NavigationCoordinator;
   private unavailableSharedStores?: Set<string>;
+  /** 進行中の相談で、共有データの排他を待つのをやめるため */
+  private sharedRefreshAbort?: AbortController;
   /** 旧ナレッジの出典の補完が終わっていない（起動時に失敗した） */
   private knowledgeBackfillPending = false;
   private readonly feedbackCoordinator: FeedbackCoordinator;
@@ -373,6 +379,7 @@ export class NavigatorController implements vscode.Disposable {
       {
         getState: () => this.sessionStore.getState(),
         prepareHistory: (entries, streamId) => this.prepareReferenceHistory(entries, streamId),
+        getConfirmedHistory: (entries, streamId) => this.protectReferenceHistory(entries, streamId, true),
         patchSession: (partial) => this.patchSession(partial),
         getCurrentModelLabel: () => this.connectionSettingsCoordinator.getCurrentModelLabel(),
         getGuidanceContext: (entryId) => this.conversationCoordinator.getGuidanceContext(entryId),
@@ -681,10 +688,18 @@ export class NavigatorController implements vscode.Disposable {
       requestState: "compacting_memory",
       statusMessage: { kind: "info", text: `${targetLabel}でコンテキスト圧縮を開始します。` }
     });
+    const refreshAbort = new AbortController();
+    const cancelListener = cancellation?.onCancellationRequested(() => refreshAbort.abort());
     try {
+      const history = await this.prepareReferenceHistory(state.conversationHistory, state.activeConversationStreamId, refreshAbort.signal);
+      if (cancellation?.isCancellationRequested) {
+        const reason = "コンテキスト圧縮を中止しました。";
+        this.patchSession({ statusMessage: { kind: "info", text: reason } });
+        return { status: "skipped", reason };
+      }
       const result = await this.conversationMemoryCoordinator.compactNow(
         this.settingsService.getSettings(),
-        await this.prepareReferenceHistory(state.conversationHistory, state.activeConversationStreamId),
+        history,
         state.activeConversationStreamId,
         target,
         cancellation
@@ -693,6 +708,7 @@ export class NavigatorController implements vscode.Disposable {
       this.patchSession({ statusMessage: { kind, text: result.reason } });
       return result;
     } finally {
+      cancelListener?.dispose();
       if (this.sessionStore.getState().requestState === "compacting_memory") {
         this.patchSession({ requestState: "idle" });
       }
@@ -1122,6 +1138,7 @@ export class NavigatorController implements vscode.Disposable {
     }
 
     activeRequest?.tokenSource.cancel();
+    this.sharedRefreshAbort?.abort();
     this.activeGuidanceRequest = undefined;
     this.patchGuidanceSession({
       requestState: "idle",
@@ -1329,9 +1346,7 @@ export class NavigatorController implements vscode.Disposable {
         case "removeContextSource": await this.referenceContext.remove(action.id); break;
         case "setContextSourceEnabled": await this.referenceContext.setEnabled(action.id, action.enabled); break;
         case "configureContextSource":
-          // A failed shared revocation can still have restricted the conversation locally.
-          try { await this.referenceContext.configure(action.id); }
-          finally { await this.persistActiveContextSources(); }
+          await this.configureContextSource(action.id);
           return;
         case "selectContextDocuments": await this.referenceContext.selectDocuments(action.id); break;
         case "openContextDocument": await this.referenceContext.openDocument(action.id); break;
@@ -1347,6 +1362,21 @@ export class NavigatorController implements vscode.Disposable {
 
   public searchKnowledge(query: string): void {
     this.knowledgeCoordinator.search(query);
+  }
+
+  /** A failed shared revocation can still have restricted the conversation locally. */
+  private async configureContextSource(id: string): Promise<void> {
+    let failure: unknown;
+    try { await this.referenceContext!.configure(id); }
+    catch (error) { failure = error; }
+    try { await this.persistActiveContextSources(); }
+    catch (error) {
+      if (!failure) throw error;
+      if (failure instanceof ReferenceContextError) {
+        throw new ReferenceContextError(`${failure.message} この会話の設定も保存できなかったため、再読み込みすると元の設定に戻ることがあります。`, { cause: failure });
+      }
+    }
+    if (failure) throw failure;
   }
 
   private async persistActiveContextSources(): Promise<void> {
@@ -1705,10 +1735,12 @@ export class NavigatorController implements vscode.Disposable {
     }
 
     this.patchGuidanceSession({ requestState: "preparing_guidance", guidanceCompleted: false, guidanceCompletedStreamId: undefined });
+    const { signal } = this.sharedRefreshAbort = new AbortController();
 
     try {
       // 更新失敗でも相談は続けるが、削除・許可変更を確認できない補助データは送らない。
-      const refreshed = await Promise.allSettled([this.feedbackStore?.refresh?.(), this.knowledgeStore?.refresh?.(), this.providerEvaluationStore?.refresh?.()]);
+      const refreshed = await Promise.allSettled([this.feedbackStore?.refresh?.(signal), this.knowledgeStore?.refresh?.(signal), this.providerEvaluationStore?.refresh?.(signal)]);
+      if (signal.aborted) return { ok: false };
       this.unavailableSharedStores = new Set(["feedback", "knowledge", "routing"].filter((_, index) => refreshed[index].status === "rejected"));
       if (this.unavailableSharedStores.size) this.writeDiagnostic({ event: "shared_storage_refresh_failed" });
       const options = typeof optionsOrFactory === "function"
@@ -1756,6 +1788,7 @@ export class NavigatorController implements vscode.Disposable {
         activeRequest.tokenSource.dispose();
         this.activeGuidanceRequest = undefined;
       }
+      this.sharedRefreshAbort = undefined;
       const requestState = this.sessionStore.getState().requestState;
       // 自動助言の間隔は「前の助言が終わってから」で数える。idle へ戻すと待機中の
       // 自動助言が同期的に発火しうるので、起点の更新はその前に済ませる。
@@ -1839,10 +1872,14 @@ export class NavigatorController implements vscode.Disposable {
         ? this.clearSelectionPreview(preview)
         : preview;
 
-    const history = this.protectReferenceHistory(this.sessionStore.getState().conversationHistory);
+    const unprotectedHistory = this.sessionStore.getState().conversationHistory;
+    const history = this.protectReferenceHistory(unprotectedHistory);
     // Only the conversation's own provenance constrains routing. Local-only excerpts for this turn
     // are withheld after routing when the destination is not a verified local model.
     const historyLocalOnly = history.some(entry => entry.requestPlan?.referenceLocalOnly);
+    // 会話に残す区分。取り消しの記録を読めないだけの制限は、今回の送信だけに適用して残さない
+    // （出所IDは残すので、読めるようになれば送信のたびに取り消しを照合できる）。
+    let recordedLocalOnly = this.protectReferenceHistory(unprotectedHistory, undefined, true).some(entry => entry.requestPlan?.referenceLocalOnly);
     const requestId = this.nextGuidanceRequestId++;
     const tokenSource = new vscode.CancellationTokenSource();
     this.activeGuidanceRequest = { id: requestId, tokenSource };
@@ -1900,11 +1937,12 @@ export class NavigatorController implements vscode.Disposable {
       const model = this.connectionService.getConnectedModel();
       const catalog = await this.referenceContext.catalog(prepared.context, options.userPrompt ?? "",
         isVerifiedReferenceLocalModel(model), Math.min(REFERENCE_SEARCH_LIMITS.catalogChars, Math.floor(deriveModelProfile(model?.profileSource).contextBudget * 0.75)),
-        prepared.referenceActiveFilePath, () => this.refreshKnowledgePermissions());
+        prepared.referenceActiveFilePath, () => this.refreshRequestPermissions());
       if (tokenSource.token.isCancellationRequested) return { ok: false };
       if (!vscode.workspace.isTrusted) throw new ReferenceContextError("ワークスペースの信頼が変更されたため、資料の送信を中止しました。");
       if (catalog.length) {
         catalogLocalOnly = catalog.some(item => item.localOnly);
+        recordedLocalOnly ||= catalog.some(item => item.localOnly && !this.isRestrictedOnlyByUnreadablePermission(item.sourceId));
         catalogSourceIds.push(...catalog.flatMap(item => item.sourceId ? [item.sourceId] : []));
         retrieval = await this.adviceService.planReferenceSearch(options.userPrompt ?? prepared.context.selectedText ?? "現在のコードについて相談",
           prepared.context.additionalContext, catalog, tokenSource.token, prepared.context);
@@ -1924,6 +1962,7 @@ export class NavigatorController implements vscode.Disposable {
       return { ok: false };
     }
     let referenceLocalOnly = historyLocalOnly || catalogLocalOnly || Boolean(prepared.context.referenceDocuments?.some(doc => doc.localOnly));
+    recordedLocalOnly ||= Boolean(prepared.context.referenceDocuments?.some(doc => doc.localOnly && !this.isRestrictedOnlyByUnreadablePermission(doc.sourceId)));
     prepared.requestPlan.referenceLocalOnly = referenceLocalOnly;
     prepared.requestPlan.referenceSourceIds = [...new Set([
       ...history.filter(entry => entry.transmissionClass !== "excluded")
@@ -1935,8 +1974,12 @@ export class NavigatorController implements vscode.Disposable {
     try {
       // Automatic observations concern the current code and explicit current task.
       // Old answers and summaries can retain requirements removed from the editor.
-      conversationMemory = options.kind === "always" ? "" : await this.conversationMemoryCoordinator.assemble(settings,
-        await this.prepareReferenceHistory(history, state.activeConversationStreamId), state.activeConversationStreamId, tokenSource.token);
+      if (options.kind === "always") conversationMemory = "";
+      else {
+        const memoryHistory = await this.prepareRequestHistory(history, state.activeConversationStreamId);
+        if (tokenSource.token.isCancellationRequested) return { ok: false };
+        conversationMemory = await this.conversationMemoryCoordinator.assemble(settings, memoryHistory, state.activeConversationStreamId, tokenSource.token);
+      }
     } catch (error) {
       this.patchGuidanceSession({ statusMessage: { kind: "warning", text: error instanceof Error ? error.message : "会話を引き継げません。" } });
       return { ok: false };
@@ -1950,7 +1993,7 @@ export class NavigatorController implements vscode.Disposable {
     const sourceIds = prepared.requestPlan.referenceSourceIds;
     let knowledgeItems = this.findReusableKnowledge(prepared.context);
     if (this.referenceContext && (sourceIds.length || knowledgeItems.some(record => record.referenceSourceIds?.length))) {
-      await this.refreshKnowledgePermissions();
+      await this.refreshRequestPermissions();
       knowledgeItems = this.findReusableKnowledge(prepared.context);
     }
     if (tokenSource.token.isCancellationRequested || this.activeGuidanceRequest?.id !== requestId) {
@@ -1959,12 +2002,15 @@ export class NavigatorController implements vscode.Disposable {
     }
     referenceLocalOnly ||= this.protectReferenceHistory(history).some(entry => entry.requestPlan?.referenceLocalOnly);
     referenceLocalOnly ||= sourceIds.some(id => this.knowledgeStore.isReferenceSourceRevoked(id) !== false);
+    recordedLocalOnly ||= this.protectReferenceHistory(unprotectedHistory, undefined, true).some(entry => entry.requestPlan?.referenceLocalOnly);
+    recordedLocalOnly ||= sourceIds.some(id => this.knowledgeStore.isReferenceSourceRevoked(id) === true);
     if (referenceLocalOnly && !isVerifiedReferenceLocalModel(this.connectionService.getConnectedModel())) {
       throw new ReferenceContextError("参照先の送信許可が変更されたため、外部送信を中止しました。");
     }
     // 利用範囲をこのPC上に限ったナレッジを使った回答も、同じ範囲に限る。
-    referenceLocalOnly ||= knowledgeItems.some(item => this.getKnowledgeRestriction(item) !== undefined);
-    prepared.requestPlan.referenceLocalOnly = referenceLocalOnly;
+    const knowledgeLocalOnly = knowledgeItems.some(item => this.getKnowledgeRestriction(item) !== undefined);
+    referenceLocalOnly ||= knowledgeLocalOnly;
+    prepared.requestPlan.referenceLocalOnly = recordedLocalOnly || knowledgeLocalOnly;
     prepared.requestPlan.referenceSourceIds = [...new Set([
       ...(prepared.requestPlan.referenceSourceIds ?? []), ...knowledgeItems.flatMap(item => item.referenceSourceIds ?? [])
     ])];
@@ -2510,30 +2556,50 @@ export class NavigatorController implements vscode.Disposable {
     this.patchGuidanceSession({ statusMessage: { kind: "warning", text } });
   }
 
-  private async prepareReferenceHistory(entries: ConversationEntry[], streamId?: string): Promise<ConversationEntry[]> {
-    if (entries.some(entry => entry.requestPlan?.referenceSourceIds?.length || entry.requestPlan?.referenceDocuments?.length)) {
-      await this.refreshKnowledgePermissions();
-    }
+  private async prepareReferenceHistory(entries: ConversationEntry[], streamId?: string, signal?: AbortSignal): Promise<ConversationEntry[]> {
+    if (hasReferenceProvenance(entries)) await this.refreshKnowledgePermissions(signal);
     return this.protectReferenceHistory(entries, streamId);
   }
 
-  private async refreshKnowledgePermissions(): Promise<void> {
+  private async prepareRequestHistory(entries: ConversationEntry[], streamId?: string): Promise<ConversationEntry[]> {
+    if (hasReferenceProvenance(entries)) await this.refreshRequestPermissions();
+    return this.protectReferenceHistory(entries, streamId);
+  }
+
+  /**
+   * 1回の相談の中での読み直し。一度読み直せなければ、その相談では待ち直さずローカル限定のまま扱う
+   * （排他の待ちは1回で最大10秒かかる）。その後に別の操作で読めるようになっていれば、読み直す。
+   */
+  private async refreshRequestPermissions(): Promise<void> {
+    if (this.unavailableSharedStores?.has("knowledge") && !this.knowledgeStore.permissionsReadable) return;
+    await this.refreshKnowledgePermissions(this.sharedRefreshAbort?.signal);
+  }
+
+  private async refreshKnowledgePermissions(signal?: AbortSignal): Promise<void> {
     try {
-      await this.knowledgeStore.refresh();
+      await this.knowledgeStore.refresh(signal);
       this.unavailableSharedStores?.delete("knowledge");
     }
     catch {
+      if (signal?.aborted) return;
       (this.unavailableSharedStores ??= new Set()).add("knowledge");
       this.writeDiagnostic({ event: "shared_storage_refresh_failed" });
     }
   }
 
-  private protectReferenceHistory(entries: ConversationEntry[], streamId = this.sessionStore.getState().activeConversationStreamId): ConversationEntry[] {
+  /** ローカル限定の理由が、取り消しの記録を読めないことだけの添付か（添付自身の設定は外部送信可） */
+  private isRestrictedOnlyByUnreadablePermission(sourceId?: string): boolean {
+    return Boolean(sourceId) && this.knowledgeStore.isReferenceSourceRevoked(sourceId!) === undefined &&
+      this.referenceContext?.sources().some(source => source.id === sourceId && !source.localOnly) === true;
+  }
+
+  private protectReferenceHistory(entries: ConversationEntry[], streamId = this.sessionStore.getState().activeConversationStreamId,
+    confirmedOnly = false): ConversationEntry[] {
     const context = this.referenceContext;
     if (!context) return [...entries];
     // ホームの下書きなど、会話と違う添付を表示している間も、会話自身の送信許可で判定する。
     return context.protectHistory(entries, streamId && context.conversationId !== streamId
-      ? this.conversationStore.getContextSources(streamId) : undefined);
+      ? this.conversationStore.getContextSources(streamId) : undefined, confirmedOnly);
   }
 
   /** 旧ナレッジの元の会話で、添付の送信許可を確認できるか。添付が外されていて取り消しの有無が分からない場合は unknown。 */

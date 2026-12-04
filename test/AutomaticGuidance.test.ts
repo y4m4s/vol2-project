@@ -47,6 +47,7 @@ const { ConversationMemoryCoordinator } = require("../src/application/coordinato
 const { LmStudioCoordinator } = require("../src/application/coordinators/LmStudioCoordinator") as typeof import("../src/application/coordinators/LmStudioCoordinator");
 const { ConnectionSettingsCoordinator } = require("../src/application/coordinators/ConnectionSettingsCoordinator") as typeof import("../src/application/coordinators/ConnectionSettingsCoordinator");
 const { LmStudioServerService } = require("../src/services/LmStudioServerService") as typeof import("../src/services/LmStudioServerService");
+const { AdditionalContextCoordinator } = require("../src/application/coordinators/AdditionalContextCoordinator") as typeof import("../src/application/coordinators/AdditionalContextCoordinator");
 loader._load = originalLoad;
 
 interface Options { kind: "always"; prepared: PreparedGuidanceRequest; assistanceDepth: AssistanceDepth }
@@ -184,6 +185,107 @@ test("a failed shared revocation saves the conversation's restriction before rel
   await h.driver.selectConversationStream((await h.store.createStream()).id);
   await h.driver.selectConversationStream(stream.id);
   assert.equal(h.attachments()[0].localOnly, true);
+});
+
+test("when the conversation cannot be saved either, the revocation guidance is kept", async t => {
+  const h = await lifecycleHarness(async () => ({ ok: true, text: "助言" }));
+  t.after(h.dispose);
+  const { ReferenceContextError } = require("../src/shared/referenceContext") as typeof import("../src/shared/referenceContext");
+  const stream = await h.store.createStream();
+  await h.driver.selectConversationStream(stream.id);
+  let failure: Error | undefined = new ReferenceContextError("もう一度「ローカル限定」を選んでください。");
+  Object.assign(h.driver, { referenceContext: { conversationId: stream.id, sources: () => [], configure: async () => { if (failure) throw failure; } } });
+  h.store.saveContextSources = async () => { throw new Error("SQLITE_FULL"); };
+  const configure = () => h.driver.manageReferenceContext({ type: "configureContextSource", id: "source" });
+  await assert.rejects(configure(), (error: Error) => error instanceof ReferenceContextError &&
+    /もう一度「ローカル限定」/.test(error.message) && /この会話の設定も保存できなかった/.test(error.message));
+  assert.equal(h.state.requestState, "idle");
+  failure = new Error("permission store failed");
+  await assert.rejects(configure(), /permission store failed/);
+  failure = undefined;
+  await assert.rejects(configure(), /SQLITE_FULL/);
+});
+
+test("cancelling while shared data is locked stops waiting, sends nothing and releases the request gate", async t => {
+  let requests = 0;
+  const h = await lifecycleHarness(async () => { requests++; return { ok: true, text: "助言", focus: "review" }; });
+  t.after(h.dispose);
+  let blocked = true, entered!: () => void;
+  const waiting = new Promise<void>(resolve => { entered = resolve; });
+  const refresh = (signal?: AbortSignal) => blocked ? new Promise<void>((_, reject) => {
+    entered();
+    const timer = setTimeout(() => reject(new Error("the wait was not cancelled")), 3_000);
+    signal?.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason); });
+  }) : Promise.resolve();
+  Object.assign(h.driver, { knowledgeStore: { ...readablePermissions, refresh, findReusable: () => [] } });
+  const started = Date.now(), pending = h.driver.handleAutomaticGuidance();
+  await waiting;
+  h.driver.cancelGuidanceRequest(); await pending;
+  assert.ok(Date.now() - started < 1_000);
+  assert.equal(requests, 0); assert.equal(h.state.requestState, "idle");
+  assert.equal(h.state.conversationHistory.length, 0);
+  blocked = false;
+  await h.driver.handleAutomaticGuidance();
+  assert.equal(requests, 1);
+});
+
+test("one request waits for locked permissions once, and an unreadable record is not saved as a restriction", async t => {
+  const sent: GuidanceRequestInput[] = [];
+  const h = await lifecycleHarness(async input => { sent.push(input); return { ok: true, text: "助言", focus: "review" }; });
+  t.after(h.dispose);
+  let readable: boolean, revoked: boolean, sourceLocalOnly: boolean, refreshes: number;
+  const reset = (next: { readable: boolean; revoked?: boolean; sourceLocalOnly?: boolean }) => {
+    readable = next.readable; revoked = Boolean(next.revoked); sourceLocalOnly = Boolean(next.sourceLocalOnly); refreshes = 0;
+  };
+  const isRevoked = () => readable ? revoked : undefined;
+  const source = () => ({ id: "source", localOnly: sourceLocalOnly });
+  const protect = new AdditionalContextCoordinator({ list: () => [source()] } as never, () => {}, () => [], { isRevoked, set: async () => {} });
+  Object.assign(h.driver, {
+    feedbackStore: { refresh: async () => {}, getTendencySummary: () => undefined },
+    knowledgeStore: { get permissionsReadable() { return readable; }, isReferenceSourceRevoked: isRevoked, findReusable: () => [],
+      refresh: async () => { refreshes++; if (!readable) throw new Error("busy"); } },
+    referenceContext: { revision: 1, conversationId: undefined, sources: () => [source()], catalog: async (...args: unknown[]) => { await (args[5] as () => Promise<void>)(); return []; },
+      protectHistory: (entries: never, _sources: unknown, confirmedOnly: boolean) => protect.protectHistory(entries, [source() as never], confirmedOnly),
+      resolve: async () => [{ ...localOnlyReference(), sourceId: "source", localOnly: isRevoked() !== false || sourceLocalOnly }], validate: async () => {} }
+  });
+  const connection = (h.driver as unknown as { connectionService: Record<string, unknown> }).connectionService;
+  const connect = (model: object) => Object.assign(connection, { getProviderId: () => (model as { providerId: string }).providerId, getConnectedModel: () => model });
+  const last = () => h.store.get(h.state.activeConversationStreamId!)!.entries.at(-1)!;
+  const local = { providerId: "ollama", modelId: "qwen", endpoint: "http://127.0.0.1:11434" };
+  connect(local);
+
+  reset({ readable: false });
+  await h.driver.askForGuidanceWithCurrentContext("最初の質問");
+  assert.equal(sent.length, 1);
+  assert.equal(refreshes!, 1, "the failed wait is not repeated in the same request");
+  assert.deepEqual(last().requestPlan?.referenceSourceIds, ["source"]);
+  assert.equal(last().requestPlan?.referenceLocalOnly, false, "the source itself is permitted");
+  assert.equal(last().transmissionClass, "localOnly");
+  await h.driver.askForGuidanceWithCurrentContext("続きの質問");
+  assert.equal(sent.length, 2); assert.equal(refreshes!, 2);
+  assert.equal(last().requestPlan?.referenceLocalOnly, false, "an inherited unreadable permission is not saved either");
+
+  // 読めない間は、外部はもちろんLAN上のローカルLLMへも送らない
+  const lan = { ...local, endpoint: "http://192.168.0.10:11434" };
+  connect(lan);
+  await h.driver.askForGuidanceWithCurrentContext("LANへの質問");
+  assert.equal(sent.length, 2);
+  // 読めるようになれば、通常のローカル会話として続けられる。取り消しがあれば、残した出所IDで照合して止める
+  reset({ readable: true });
+  await h.driver.askForGuidanceWithCurrentContext("復旧後の質問");
+  assert.equal(sent.length, 3);
+  reset({ readable: true, revoked: true });
+  await h.driver.askForGuidanceWithCurrentContext("取り消し後の質問");
+  assert.equal(sent.length, 3);
+
+  // 添付自身のローカル限定と、確認できた取り消しは残す
+  connect(local);
+  await h.driver.askForGuidanceWithCurrentContext("取り消し後のローカルの質問");
+  assert.equal(last().requestPlan?.referenceLocalOnly, true);
+  await h.driver.selectConversationStream((await h.store.createStream()).id);
+  reset({ readable: false, sourceLocalOnly: true });
+  await h.driver.askForGuidanceWithCurrentContext("ローカル限定の質問");
+  assert.equal(last().requestPlan?.referenceLocalOnly, true);
 });
 
 test("revoking an attachment in another window during validation stops the outgoing answer request", async t => {

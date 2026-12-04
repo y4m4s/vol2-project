@@ -264,15 +264,16 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
   /**
    * 過去の回答にも現在の送信許可を適用する。共有の取り消しを確認できない場合はローカルに限る。
    * 添付を外した・無効にしただけでは制限しない（回答した時点で許可があったことは referenceLocalOnly に記録済み）。
+   * confirmedOnly は会話・ナレッジに残す区分用で、記録を読めないだけの制限を含めない（送信の可否には使わない）。
    */
-  public protectHistory(entries: readonly ConversationEntry[], sources: readonly ContextSource[] = this.registry.list()): ConversationEntry[] {
+  public protectHistory(entries: readonly ConversationEntry[], sources: readonly ContextSource[] = this.registry.list(), confirmedOnly = false): ConversationEntry[] {
     return entries.map(entry => {
       if (entry.transmissionClass === "excluded") return entry;
       const ids = entry.requestPlan?.referenceSourceIds ?? entry.requestPlan?.referenceDocuments?.map(doc => doc.sourceId) ?? [];
       const restricted = ids.some(id => {
         const source = sources.find(source => source.id === id);
         const revoked = this.revocations.isRevoked(id);
-        return revoked !== false || (source ? source.localOnly : entry.requestPlan?.referenceLocalOnly === undefined);
+        return (confirmedOnly ? revoked === true : revoked !== false) || (source ? source.localOnly : entry.requestPlan?.referenceLocalOnly === undefined);
       });
       return restricted && entry.requestPlan ? { ...entry, transmissionClass: "localOnly", requestPlan: { ...entry.requestPlan, referenceLocalOnly: true } } : entry;
     });

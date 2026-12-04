@@ -80,7 +80,7 @@ test("ローカル限定の会話をクラウドでナレッジ化せず、ロ�
   ] } as unknown as NavigatorSessionState;
   const coordinator = new KnowledgeCoordinator(knowledge, {} as never, { getConnectedModel: () => model } as never,
     { createKnowledgeDraft: async () => { called++; return { ok: true, draft: { title: "lesson", summary: "private", body: "private" } }; } } as never,
-    { getState: () => state, prepareHistory: async entries => entries, patchSession: partial => Object.assign(state, partial), getCurrentModelLabel: () => model.modelId, getGuidanceContext: () => undefined });
+    { getState: () => state, prepareHistory: async entries => entries, getConfirmedHistory: entries => entries, patchSession: partial => Object.assign(state, partial), getCurrentModelLabel: () => model.modelId, getGuidanceContext: () => undefined });
   await coordinator.save("local"); assert.equal(called, 0);
   model = { providerId: "ollama", modelId: "local", endpoint: "http://localhost:11434" };
   await coordinator.save("local"); assert.equal(called, 1);
@@ -111,7 +111,7 @@ test("別ウィンドウでの取り消しを、ナレッジ化と手動圧縮�
   const knowledgeCoordinator = new KnowledgeCoordinator(reader, conversations as never, connection as never,
     { createKnowledgeDraft: () => assert.fail("外部へ送信した") } as never,
     { getState: sessionStore.getState, prepareHistory: (entries, stream) => historyHost.prepareReferenceHistory(entries, stream),
-      patchSession, getCurrentModelLabel: () => undefined, getGuidanceContext: () => undefined });
+      getConfirmedHistory: entries => refs.protectHistory(entries, [], true), patchSession, getCurrentModelLabel: () => undefined, getGuidanceContext: () => undefined });
   Object.assign(controller, { sessionStore, patchSession, knowledgeStore: reader, knowledgeCoordinator, referenceContext: refs,
     conversationStore: conversations, settingsService: { getSettings: () => ({ protectedExcludedGlobs: [], excludedGlobs: [] }) },
     conversationMemoryCoordinator: new ConversationMemoryCoordinator(connection as never, conversations as never, {} as never) });
@@ -130,6 +130,54 @@ test("別ウィンドウでの取り消しを、ナレッジ化と手動圧縮�
     assert.equal(reader.isReferenceSourceRevoked("source"), true);
     assert.equal(state.requestState, "idle");
   }
+});
+
+test("取り消しの記録を読めない間のナレッジに、許可済みの資料の制限を残さない", async t => {
+  const h = await fixture(t), knowledge = new KnowledgeStore(h.uri); h.stores.push(knowledge); await knowledge.initialize();
+  let revoked: boolean | undefined;
+  const refs = new AdditionalContextCoordinator({ list: () => [] } as never, () => {}, () => [], { isRevoked: () => revoked, set: async () => {} });
+  const entry = (id: string) => ({ id, role: "assistant", text: "derived", kind: "manual", createdAt: "2026-12-01", transmissionClass: "cloudAllowed",
+    requestPlan: { referenceSourceIds: ["source"], referenceLocalOnly: false, targetFiles: [] } });
+  const state = { requestState: "idle", screen: "conversation", screenHistory: [], conversationHistory: [entry("unknown")] } as unknown as NavigatorSessionState;
+  const model = { providerId: "ollama", modelId: "local", endpoint: "http://localhost:11434" };
+  const coordinator = new KnowledgeCoordinator(knowledge, {} as never, { getConnectedModel: () => model } as never,
+    { createKnowledgeDraft: async () => ({ ok: true, draft: { title: "lesson", summary: "s", body: "b" } }) } as never,
+    { getState: () => state, prepareHistory: async entries => refs.protectHistory(entries), getConfirmedHistory: entries => refs.protectHistory(entries, [], true),
+      patchSession: partial => Object.assign(state, partial), getCurrentModelLabel: () => model.modelId, getGuidanceContext: () => undefined });
+  await coordinator.save("unknown");
+  assert.equal(knowledge.getBySourceAdviceId("unknown")?.referenceAccess, "permitted");
+  assert.deepEqual(knowledge.getBySourceAdviceId("unknown")?.referenceSourceIds, ["source"]);
+  revoked = true; state.conversationHistory = [entry("revoked")] as never;
+  await coordinator.save("revoked");
+  assert.equal(knowledge.getBySourceAdviceId("revoked")?.referenceAccess, "localOnly");
+});
+
+test("排他の待ちは中断でき、中断しても取り消しの記録と後の読み直しに影響しない", { timeout: 15_000 }, async t => {
+  const h = await fixture(t), knowledge = new KnowledgeStore(h.uri), feedback = new FeedbackStore(h.uri), provider = new ProviderEvaluationStore(h.uri);
+  h.stores.push(knowledge, feedback, provider);
+  await knowledge.initialize(); await feedback.initialize(); await provider.initialize();
+  await knowledge.setReferenceSourceRevoked("source", true);
+  for (const store of [knowledge, feedback, provider]) {
+    let release!: () => void, held!: () => void;
+    const locked = new Promise<void>(resolve => { held = resolve; });
+    const owner = withDatabaseFileLock((store as unknown as { dbUri: never }).dbUri, () => new Promise<void>(resolve => { release = resolve; held(); }));
+    await locked;
+    const abort = new AbortController(), started = Date.now(), pending = store.refresh(abort.signal);
+    setTimeout(() => abort.abort(), 50);
+    try {
+      await assert.rejects(pending, { name: "AbortError" });
+      assert.ok(Date.now() - started < 1_000);
+    } finally { release(); await owner; }
+    await store.refresh();
+  }
+  assert.equal(knowledge.isReferenceSourceRevoked("source"), true);
+
+  const file = new Uri(path.join(h.root, "leased.sqlite")) as never, abort = new AbortController();
+  await withLeasedDatabaseFileLock(file, async () => {
+    setTimeout(() => abort.abort(), 50);
+    await assert.rejects(withLeasedDatabaseFileLock(file, async () => assert.fail("排他中に実行した"), abort.signal), { name: "AbortError" });
+  });
+  assert.equal(await withLeasedDatabaseFileLock(file, async () => "ok"), "ok");
 });
 
 test("異なるNodeプロセス間でも読込と保存を排他し、終了した所有者のロックを回復する", { timeout: 15_000 }, async t => {
@@ -238,7 +286,7 @@ test("クラウド接続中も、既存のローカル限定ナレッジは新�
   ] } as unknown as NavigatorSessionState;
   const coordinator = new KnowledgeCoordinator(knowledge, {} as never, { getConnectedModel: () => ({ providerId: "copilot", modelId: "cloud" }) } as never,
     { createKnowledgeDraft: async () => { requests++; throw new Error("must not send"); } } as never,
-    { getState: () => state, prepareHistory: async entries => entries, patchSession: partial => Object.assign(state, partial), getCurrentModelLabel: () => "cloud", getGuidanceContext: () => undefined });
+    { getState: () => state, prepareHistory: async entries => entries, getConfirmedHistory: entries => entries, patchSession: partial => Object.assign(state, partial), getCurrentModelLabel: () => "cloud", getGuidanceContext: () => undefined });
   await coordinator.save("answer");
   assert.equal(requests, 0); assert.equal(state.screen, "knowledge_detail"); assert.equal(state.selectedKnowledgeId, record.id);
 });
