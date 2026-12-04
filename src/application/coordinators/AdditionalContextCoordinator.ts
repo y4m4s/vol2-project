@@ -21,7 +21,7 @@ export const REFERENCE_FULL_RESCAN_INTERVAL_MS = 30_000;
 
 /** 外部送信の許可を取り消した添付の記録。添付を外した後や、別の会話・ナレッジでも取り消しを守るために使う。 */
 export interface ReferenceRevocations {
-  /** 記録を読めない場合は undefined（添付が今の会話になければ、許可を確認できないものとして扱う） */
+  /** 記録を読めない場合は undefined。外部への送信許可を確認できないものとして扱う。 */
   isRevoked(sourceId: string): boolean | undefined;
   set(sourceId: string, revoked: boolean): Promise<void>;
 }
@@ -46,6 +46,12 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
     private readonly excluded: () => readonly string[], private readonly revocations: ReferenceRevocations = NO_REVOCATIONS) {}
 
   public sources(): ContextSource[] { return this.registry.list(); }
+  /** 共有の取り消しは送信のたびに照合する。会話に保存した添付ごとの設定は上書きしない。 */
+  private effectiveSources(): ContextSource[] {
+    return this.registry.list().map(source => ({
+      ...source, localOnly: source.localOnly || this.revocations.isRevoked(source.id) !== false
+    }));
+  }
   public async importLegacy(): Promise<void> {
     this.requireTrust();
     const items = this.registry.legacySources().filter(source => !this.sources().some(item => item.id === source.id));
@@ -69,7 +75,7 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
     this.schedule();
   }
   public view(): ReferenceContextView {
-    return { revision: this.revision, trusted: vscode.workspace.isTrusted, legacyAvailable: this.registry.legacySources().some(source => !this.sources().some(item => item.id === source.id)), workspaceAvailable: Boolean(vscode.workspace.workspaceFolders?.length), sources: this.registry.list().map(source => {
+    return { revision: this.revision, trusted: vscode.workspace.isTrusted, legacyAvailable: this.registry.legacySources().some(source => !this.sources().some(item => item.id === source.id)), workspaceAvailable: Boolean(vscode.workspace.workspaceFolders?.length), sources: this.effectiveSources().map(source => {
       const { uri: _uri, workspaceRoot: _root, ...safeSource } = source;
       let location: string | undefined;
       try { location = fileURLToPath(source.uri); } catch { /* Invalid saved URI is reported by scanning. */ }
@@ -145,10 +151,18 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
       localOnly: option.action === "external" ? false : option.action === "local" ? true : item.localOnly,
       alwaysInclude: option.action === "full" ? true : option.action === "search" ? false : item.alwaysInclude,
       skillMode: option.action === "procedure" ? "procedure" : option.action === "reference" ? "reference" : item.skillMode }));
-    // 取り消しは、記録に失敗しても今の会話の設定には必ず反映する。許可は、設定を変えた後に取り消しの記録を消す。
-    if (option.action === "local") { try { await this.revocations.set(id, true); } finally { await update(); } }
-    else await update();
+    // 取り消しは共有DBが使えない間も会話に反映する。許可は共有DBへの保存後に反映する。
+    if (option.action === "local") {
+      try { await this.revocations.set(id, true); }
+      catch (cause) {
+        throw new ReferenceContextError("この会話をローカル限定にしました。他の会話に適用する取り消し記録を保存できませんでした。利用設定でもう一度「ローカル限定」を選んでください。", { cause });
+      }
+      finally { await update(); this.invalidate(); }
+      await this.refresh();
+      return;
+    }
     if (option.action === "external") await this.revocations.set(id, false);
+    await update();
     this.invalidate(); await this.refresh();
   }
   public async selectDocuments(id: string): Promise<void> {
@@ -194,18 +208,20 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
     const { relative, root } = this.activeFileScope(activePath);
     const rank = (group: ContextSource[]) => resolveReferenceContext(group, this.documents, context, question,
       relative, root, search?.documentIds, search?.queries);
-    const current = this.registry.list();
+    const current = this.effectiveSources();
     if (verifiedLocal) return rank(current);
     // Keep withheld provenance, but never let it occupy a sendable excerpt slot.
     return [...rank(current.filter(source => !source.localOnly)), ...rank(current.filter(source => source.localOnly))];
   }
-  public async catalog(context: GuidanceContext, question: string, verifiedLocal: boolean, maxChars: number, activePath?: string): Promise<ReferenceCatalogItem[]> {
+  public async catalog(context: GuidanceContext, question: string, verifiedLocal: boolean, maxChars: number, activePath?: string,
+    refreshPermissions?: () => Promise<void>): Promise<ReferenceCatalogItem[]> {
     if (!vscode.workspace.isTrusted) return [];
     await this.refresh();
+    if (this.documents.length) await refreshPermissions?.();
     if (!vscode.workspace.isTrusted) return [];
     const terms = referenceQueryTerms(`${question}\n${context.additionalContext ?? ""}\n${context.activeFileLanguage ?? ""}`);
     const { relative, root } = this.activeFileScope(activePath);
-    const sources = this.registry.list().filter(source => (verifiedLocal || !source.localOnly) &&
+    const sources = this.effectiveSources().filter(source => (verifiedLocal || !source.localOnly) &&
       matchesReferenceScope(source, context.activeFileLanguage, relative, root));
     // Metadata can be confidential too. Never expose private paths or Skill descriptions to cloud models.
     const items = this.documents.filter(doc => sources.some(source => source.id === doc.sourceId && !source.alwaysInclude &&
@@ -224,7 +240,7 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
     if (this.pending) await this.pending;
     const stale = () => new ReferenceContextError("参照資料または許可設定が更新されました。送信内容を確認してもう一度お試しください。");
     if (revision !== this.revision || this.dirty) throw stale();
-    const sources = this.registry.list();
+    const sources = this.effectiveSources();
     const targets = new Map<string, { source: ContextSource; documents: Map<string, ReferenceDocument> }>();
     for (const excerpt of excerpts) {
       const doc = this.documents.find(doc => doc.id === excerpt.id.slice(0, excerpt.id.lastIndexOf(":")) && doc.sourceId === excerpt.sourceId);
@@ -246,7 +262,7 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
     if (revision !== this.revision) throw stale();
   }
   /**
-   * 過去の回答にも、現在の送信許可を適用する。制限するのは、許可を取り消した添付と、許可の記録がない旧データだけ。
+   * 過去の回答にも現在の送信許可を適用する。共有の取り消しを確認できない場合はローカルに限る。
    * 添付を外した・無効にしただけでは制限しない（回答した時点で許可があったことは referenceLocalOnly に記録済み）。
    */
   public protectHistory(entries: readonly ConversationEntry[], sources: readonly ContextSource[] = this.registry.list()): ConversationEntry[] {
@@ -256,7 +272,7 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
       const restricted = ids.some(id => {
         const source = sources.find(source => source.id === id);
         const revoked = this.revocations.isRevoked(id);
-        return revoked || (source ? source.localOnly : revoked === undefined || entry.requestPlan?.referenceLocalOnly === undefined);
+        return revoked !== false || (source ? source.localOnly : entry.requestPlan?.referenceLocalOnly === undefined);
       });
       return restricted && entry.requestPlan ? { ...entry, transmissionClass: "localOnly", requestPlan: { ...entry.requestPlan, referenceLocalOnly: true } } : entry;
     });
@@ -264,11 +280,11 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
   /** 今の会話でローカル限定になっている、または許可を取り消した添付を含むか */
   public hasRestrictedSource(ids: readonly string[]): boolean {
     const sources = this.registry.list();
-    return ids.some(id => this.revocations.isRevoked(id) || sources.some(source => source.id === id && source.localOnly));
+    return ids.some(id => this.revocations.isRevoked(id) !== false || sources.some(source => source.id === id && source.localOnly));
   }
   /** 送信許可の記録がない旧ナレッジ用。今の会話で許可を確認できる場合だけ true */
   public canReuseReferenceSources(ids: readonly string[]): boolean {
-    const sources = this.registry.list();
+    const sources = this.effectiveSources();
     return ids.every(id => sources.some(source => source.id === id && source.enabled && !source.localOnly));
   }
   public async refresh(force = false, requestedSkills: readonly ReferenceDocument[] = []): Promise<void> {

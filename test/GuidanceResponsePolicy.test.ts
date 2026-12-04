@@ -356,6 +356,16 @@ test("コードの出力を頼んだ質問だけを実装コードの依頼と�
     "I want the code",
     "Please show me working code for this",
     "generate code",
+    "Please write the full code without recursion.",
+    "Please write the code instead of pseudocode.",
+    "Please write the code, but do not use a library.",
+    "I don't understand Python, please write the code",
+    "I don't think hints are enough, please write the code",
+    "I don't see the problem, please show me the code",
+    "Please write Python code without legacy code",
+    "Please write TypeScript code instead of Python code",
+    "Please write Go code, not Rust code",
+    "Please write TypeScript code rather than JavaScript code",
     "Please write code that sorts this list"
   ]) assert.equal(userExplicitlyRequestedImplementationCode(prompt), true, prompt);
 });
@@ -409,6 +419,18 @@ test("コードについての質問・報告・拒否では実装コードを�
     "show me how this code works",
     "I want code to run faster",
     "without code please",
+    "without any sample code please",
+    "Instead of code please give me hints",
+    "I do not want you to write code",
+    "I don't need code",
+    "No Python code please",
+    "I don't want full working code",
+    "I don't want to see the code please",
+    "I don't think I need code",
+    "Help me, but don't just hand me the code and write code",
+    "Without any C++ code please",
+    "No C# code please",
+    "No SQL code please",
     "What does the code do",
     "No code please",
     "Please give me a hint about this code",
@@ -449,6 +471,7 @@ test("コードについての質問への長いコードは検査で止める",
     assert.deepEqual(validate(prompt), { ok: false, reason: "implementationCodeNotRequested" }, prompt);
   }
   assert.equal(validate("修正後のコードを見せてください").ok, true);
+  assert.equal(validate("Please write the full code without recursion.").ok, true);
 });
 
 test("明示的な比較では、2つの言語の短いコード例を許可する", () => {

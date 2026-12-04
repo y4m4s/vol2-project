@@ -83,6 +83,17 @@ test("revoked sources are stored with the knowledge and unreadable while the dat
   assert.equal(store.isReferenceSourceRevoked("source"), false);
 });
 
+test("a failed refresh invalidates previously cached permissions until the next successful read", async t => {
+  const { store } = await setup(t);
+  assert.equal(store.isReferenceSourceRevoked("source"), false);
+  const stub = t.mock.method(store as unknown as { mutate(): Promise<void> }, "mutate", async () => { throw new Error("busy"); });
+  await assert.rejects(store.refresh(), /busy/);
+  assert.equal(store.isReferenceSourceRevoked("source"), undefined);
+  stub.mock.restore();
+  await store.refresh();
+  assert.equal(store.isReferenceSourceRevoked("source"), false);
+});
+
 test("malformed provenance is never treated as unrestricted legacy knowledge", async t => {
   const { store, db } = await setup(t);
   const permitted = await store.create({ title: "TypeScript", summary: "lesson", body: "body", referenceSourceIds: ["source"] });

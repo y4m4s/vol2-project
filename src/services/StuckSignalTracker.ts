@@ -568,9 +568,10 @@ export class StuckSignalTracker {
   }
 
   private noteNearbyEdit(occurrence: Occurrence, now: number): void {
+    if (occurrence.missingSince !== undefined) return;
     occurrence.lastNearbyEditAt = now;
     if (occurrence.nearbyEdits < this.heuristics.persistentMinEditsNearby) occurrence.nearbyEdits++;
-    if (occurrence.missingSince === undefined && occurrence.effortWindows.size < this.heuristics.prolongedMinWindows) {
+    if (occurrence.effortWindows.size < this.heuristics.prolongedMinWindows) {
       occurrence.effortWindows.add(Math.floor((now - occurrence.firstSeenAt) / this.heuristics.prolongedWindowMs));
     }
   }

@@ -50,6 +50,7 @@ const { LmStudioServerService } = require("../src/services/LmStudioServerService
 loader._load = originalLoad;
 
 interface Options { kind: "always"; prepared: PreparedGuidanceRequest; assistanceDepth: AssistanceDepth }
+const readablePermissions = { refresh: async () => {}, isReferenceSourceRevoked: () => false };
 interface Driver {
   acceptLearningSuggestion(id: string): Promise<void>;
   cancelGuidanceRequest(): void;
@@ -97,7 +98,7 @@ test("reused knowledge carries its reference IDs into subsequent answer provenan
   t.after(h.dispose);
   let allowed = true;
   const knowledge = { id: "knowledge", referenceSourceIds: ["source"], title: "TypeScript", summary: "lesson", body: "lesson", status: "active", createdAt: "", updatedAt: "" };
-  Object.assign(h.driver, { knowledgeStore: { findReusable: (_context: unknown, _limit: number, filter: (item: typeof knowledge) => boolean) => [knowledge].filter(filter) },
+  Object.assign(h.driver, { knowledgeStore: { ...readablePermissions, findReusable: (_context: unknown, _limit: number, filter: (item: typeof knowledge) => boolean) => [knowledge].filter(filter) },
     referenceContext: { revision: 1, canReuseReferenceSources: () => allowed, hasRestrictedSource: () => false, protectHistory: (entries: unknown) => entries,
       resolve: async () => [], validate: async () => {} } });
   await h.driver.handleAutomaticGuidance();
@@ -115,7 +116,7 @@ test("knowledge from permitted references is reused in any conversation until th
   let revoked = false;
   const permitted = { id: "permitted", referenceSourceIds: ["source"], referenceAccess: "permitted", title: "TypeScript", summary: "lesson", body: "lesson", status: "active", createdAt: "", updatedAt: "" };
   const items = [permitted, { ...permitted, id: "private", localOnly: true, referenceAccess: "localOnly" }, { ...permitted, id: "legacy", referenceAccess: "unknown" }];
-  Object.assign(h.driver, { knowledgeStore: { findReusable: (_context: unknown, _limit: number, filter: (item: typeof permitted) => boolean) => items.filter(filter) },
+  Object.assign(h.driver, { knowledgeStore: { ...readablePermissions, findReusable: (_context: unknown, _limit: number, filter: (item: typeof permitted) => boolean) => items.filter(filter) },
     // 元の添付が付いていない会話
     referenceContext: { revision: 1, canReuseReferenceSources: () => false, hasRestrictedSource: () => revoked, protectHistory: (entries: unknown) => entries,
       resolve: async () => [], validate: async () => {} } });
@@ -134,7 +135,7 @@ test("knowledge limited to this PC is reused only there, and keeps the answer lo
   const h = await lifecycleHarness(async input => { sent.push(input); return { ok: true, text: "助言", focus: "review" }; });
   t.after(h.dispose);
   const items = [{ id: "private", localOnly: true, referenceSourceIds: ["source"], referenceAccess: "localOnly", title: "TypeScript", summary: "lesson", body: "lesson", status: "active", createdAt: "", updatedAt: "" }];
-  Object.assign(h.driver, { knowledgeStore: { findReusable: (_context: unknown, _limit: number, filter: (item: typeof items[0]) => boolean) => items.filter(filter) },
+  Object.assign(h.driver, { knowledgeStore: { ...readablePermissions, findReusable: (_context: unknown, _limit: number, filter: (item: typeof items[0]) => boolean) => items.filter(filter) },
     referenceContext: { revision: 1, canReuseReferenceSources: () => false, hasRestrictedSource: () => false, protectHistory: (entries: unknown) => entries,
       resolve: async () => [], validate: async () => {} } });
   const connect = (endpoint: string) => Object.assign((h.driver as unknown as { connectionService: Record<string, unknown> }).connectionService,
@@ -165,6 +166,39 @@ test("a reference picker holds the operation gate until its changes finish", asy
   release(); await editing;
   assert.equal(h.state.requestState, "idle");
   await h.driver.handleAutomaticGuidance(); assert.equal(requests, 1);
+});
+
+test("a failed shared revocation saves the conversation's restriction before releasing the picker", async t => {
+  const h = await lifecycleHarness(async () => ({ ok: true, text: "助言" }));
+  t.after(h.dispose);
+  const stream = await h.store.createStream();
+  const source: ContextSource = { id: "attachment", uri: "file:///docs", label: "docs", directory: true, kind: "document",
+    scope: "workspace", enabled: true, localOnly: false, languages: [], appliesTo: [], selectedPaths: [], skillMode: "reference" };
+  await h.store.saveContextSources(stream.id, [source]);
+  await h.driver.selectConversationStream(stream.id);
+  Object.assign(h.driver, { referenceContext: { conversationId: stream.id, sources: () => [source],
+    configure: async () => { source.localOnly = true; throw new Error("shared DB busy"); } } });
+  await assert.rejects(h.driver.manageReferenceContext({ type: "configureContextSource", id: source.id }), /shared DB busy/);
+  assert.equal(h.state.requestState, "idle");
+  assert.equal(h.store.getContextSources(stream.id)[0].localOnly, true);
+  await h.driver.selectConversationStream((await h.store.createStream()).id);
+  await h.driver.selectConversationStream(stream.id);
+  assert.equal(h.attachments()[0].localOnly, true);
+});
+
+test("revoking an attachment in another window during validation stops the outgoing answer request", async t => {
+  let sent = 0, sharedRevoked = false, cachedRevoked = false;
+  const h = await lifecycleHarness(async () => { sent++; return { ok: true, text: "助言" }; });
+  t.after(h.dispose);
+  Object.assign(h.driver, {
+    knowledgeStore: { refresh: async () => { cachedRevoked = sharedRevoked; }, isReferenceSourceRevoked: () => cachedRevoked, findReusable: () => [] },
+    referenceContext: { revision: 1, protectHistory: (entries: unknown) => entries,
+      resolve: async () => [{ ...localOnlyReference(), localOnly: false }],
+      validate: async () => { sharedRevoked = true; } }
+  });
+  await h.driver.handleAutomaticGuidance();
+  assert.equal(sent, 0);
+  assert.match(h.state.statusMessage?.text ?? "", /許可が変更/);
 });
 
 test("registered references enter real requests, persist provenance, and invalidate automatic fingerprints", async t => {
@@ -486,7 +520,7 @@ async function lifecycleHarness(respond: (input: GuidanceRequestInput) => Promis
       automaticEditorSnapshot: () => `v${documentVersion}:cursor${cursorRevision}`,
       automaticDocumentSnapshot: () => `v${documentVersion}` },
     requestPlanner: new RequestPlanner(), requestPlanCoordinator: { externalize: (prepared: PreparedGuidanceRequest) => prepared },
-    knowledgeStore: { findReusable: () => [] }, adviceService: { requestGuidance: respond },
+    knowledgeStore: { ...readablePermissions, findReusable: () => [] }, adviceService: { requestGuidance: respond },
     rememberSelectionContext: (preview: unknown) => preview,
     getGuidanceAdditionalContext: (currentState: NavigatorSessionState) => currentState.screen === "main"
       ? currentState.pendingAdditionalContext ?? currentState.activeAdditionalContext

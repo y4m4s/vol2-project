@@ -3,6 +3,7 @@ import { repeatsExistingCallProposal } from "./AutomaticAdviceGrounding";
 import { parseAutomaticFocus } from "../shared/automaticGuidance";
 import { MAX_GUIDANCE_RESPONSE_CHARS } from "./AiRequestPolicy";
 import type { LearnerBackground } from "./ComparisonPolicy";
+import { LANGUAGE_CATALOG } from "../shared/learningProfile";
 
 export type GuidanceResponseValidation =
   | { ok: true; outcome: "advice"; text: string; normalized: boolean; focus?: AutomaticGuidanceFocus }
@@ -304,7 +305,15 @@ const EN_CODE_REQUESTS = [
   new RegExp(`\\b(?:need|want|like)\\s+(?:(?:a|an|the|some|short|full|complete|working|sample)\\s+){0,3}${EN_CODE_NOUN}\\b(?!\\s+to\\b)`, "i")
 ];
 const JA_NOT_A_REQUEST = /(?:ください|ほしい|欲しい)、?(?:とは|と言|という|わけでは|のでは|では(?:な|あり))/;
-const EN_NOT_A_REQUEST = /\b(?:don'?t|do not|without|rather than|instead of|never|no (?:\w+ )?code|not (?:\w+ )?code)\b/i;
+const EN_LANGUAGE_NAMES = [...Object.values(LANGUAGE_CATALOG).flatMap((language) => [language.label, ...language.aliases]), "SQL", "HTML", "CSS", "shell", "bash"]
+  .map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+const EN_NEGATED_WORDS = "want|need|like|you|to|please|ever|just|write|writing|show|showing|give|giving|provide|providing|generate|generating|include|including|use|using|see|seeing|have|hand|handing|think|i|me|any|a|an|the|full|actual|complete|working|sample|example|implementation|source";
+// Scope the negation to the requested output. "Without recursion" constrains the implementation, and
+// "instead of Python code" names an alternative, so contrasts do not skip over language names.
+const EN_NEGATED_CODE = new RegExp(
+  `\\b(?:(?:rather than|instead of|not)\\s+(?:(?:${EN_NEGATED_WORDS})\\s+)*|` +
+  `(?:don['’]?t|do not|never|without|no)\\s+(?:(?:${EN_NEGATED_WORDS}|${EN_LANGUAGE_NAMES})\\s+)*)${EN_CODE_NOUN}\\b`, "i"
+);
 
 /**
  * ユーザーが実装コードの出力を頼んだか。コードへの言及（「このコードの意味を教えてください」）や
@@ -315,7 +324,7 @@ export function userExplicitlyRequestedImplementationCode(userPrompt?: string): 
   const sentences = userPrompt.normalize("NFKC").split(/(?<=[。!?\n])|(?<=\.)\s+/).map((item) => item.trim()).filter(Boolean);
   return sentences.some((sentence) =>
     (!JA_NOT_A_REQUEST.test(sentence) && JA_CODE_REQUESTS.some((pattern) => pattern.test(sentence))) ||
-    (!EN_NOT_A_REQUEST.test(sentence) && EN_CODE_REQUESTS.some((pattern) => pattern.test(sentence))));
+    (!EN_NEGATED_CODE.test(sentence) && EN_CODE_REQUESTS.some((pattern) => pattern.test(sentence))));
 }
 
 function hasDisallowedCodeFence(text: string, allowMermaid: boolean, maxShortCodeBlocks: number): boolean {

@@ -8,6 +8,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as os from "node:os";
 import type { NavigatorSessionState } from "../src/shared/types";
+import type { KnowledgeCoordinatorHost } from "../src/application/coordinators/KnowledgeCoordinator";
 class Uri {
   public readonly scheme = "file";
   public constructor(public readonly fsPath: string) {}
@@ -32,6 +33,9 @@ const { ProviderEvaluationStore } = require("../src/services/ProviderEvaluationS
 const { ConversationCoordinator } = require("../src/application/coordinators/ConversationCoordinator") as typeof import("../src/application/coordinators/ConversationCoordinator");
 const { ConversationStore } = require("../src/services/ConversationStore") as typeof import("../src/services/ConversationStore");
 const { KnowledgeCoordinator } = require("../src/application/coordinators/KnowledgeCoordinator") as typeof import("../src/application/coordinators/KnowledgeCoordinator");
+const { AdditionalContextCoordinator } = require("../src/application/coordinators/AdditionalContextCoordinator") as typeof import("../src/application/coordinators/AdditionalContextCoordinator");
+const { NavigatorController } = require("../src/application/NavigatorController") as typeof import("../src/application/NavigatorController");
+const { ConversationMemoryCoordinator } = require("../src/application/coordinators/ConversationMemoryCoordinator") as typeof import("../src/application/coordinators/ConversationMemoryCoordinator");
 loader._load = original;
 async function fixture(t: TestContext) {
   const parent = path.resolve(os.tmpdir()), root = await fs.mkdtemp(path.join(parent, "navicom-shared-"));
@@ -76,13 +80,56 @@ test("ローカル限定の会話をクラウドでナレッジ化せず、ロ�
   ] } as unknown as NavigatorSessionState;
   const coordinator = new KnowledgeCoordinator(knowledge, {} as never, { getConnectedModel: () => model } as never,
     { createKnowledgeDraft: async () => { called++; return { ok: true, draft: { title: "lesson", summary: "private", body: "private" } }; } } as never,
-    { getState: () => state, patchSession: partial => Object.assign(state, partial), getCurrentModelLabel: () => model.modelId, getGuidanceContext: () => undefined });
+    { getState: () => state, prepareHistory: async entries => entries, patchSession: partial => Object.assign(state, partial), getCurrentModelLabel: () => model.modelId, getGuidanceContext: () => undefined });
   await coordinator.save("local"); assert.equal(called, 0);
   model = { providerId: "ollama", modelId: "local", endpoint: "http://localhost:11434" };
   await coordinator.save("local"); assert.equal(called, 1);
   const saved = knowledge.list({ query: "" })[0]; assert.equal(saved.localOnly, true);
   await knowledge.approve(saved.id);
   assert.equal(knowledge.findReusable({ diagnosticsSummary: [], recentEditsSummary: [], relatedSymbols: [], referencedFiles: [] }).length, 0);
+});
+
+test("別ウィンドウでの取り消しを、ナレッジ化と手動圧縮の送信前に読み直す", async t => {
+  const h = await fixture(t);
+  const writer = new KnowledgeStore(h.uri), reader = new KnowledgeStore(h.uri);
+  h.stores.push(writer, reader);
+  await writer.initialize();
+  await reader.initialize();
+  const refs = new AdditionalContextCoordinator({ list: () => [] } as never, () => {}, () => [], {
+    isRevoked: id => reader.isReferenceSourceRevoked(id), set: (id, revoked) => reader.setReferenceSourceRevoked(id, revoked)
+  });
+  const state = { requestState: "idle", activeConversationStreamId: "stream", conversationHistory: [
+    { id: "answer", role: "assistant", text: "derived", kind: "manual", transmissionClass: "cloudAllowed",
+      requestPlan: { referenceSourceIds: ["source"], referenceLocalOnly: false, targetFiles: [] } }
+  ] } as unknown as NavigatorSessionState;
+  const sessionStore = { getState: () => state };
+  const patchSession = (patch: Partial<NavigatorSessionState>) => Object.assign(state, patch);
+  const connection = { getConnectedModel: () => ({ providerId: "copilot", modelId: "cloud" }), getTestedModels: () => [] };
+  const conversations = { get: () => ({ revision: 1 }), getContextSources: () => [] };
+  const controller = Object.create(NavigatorController.prototype) as InstanceType<typeof NavigatorController>;
+  const historyHost = controller as unknown as { prepareReferenceHistory: KnowledgeCoordinatorHost["prepareHistory"] };
+  const knowledgeCoordinator = new KnowledgeCoordinator(reader, conversations as never, connection as never,
+    { createKnowledgeDraft: () => assert.fail("外部へ送信した") } as never,
+    { getState: sessionStore.getState, prepareHistory: (entries, stream) => historyHost.prepareReferenceHistory(entries, stream),
+      patchSession, getCurrentModelLabel: () => undefined, getGuidanceContext: () => undefined });
+  Object.assign(controller, { sessionStore, patchSession, knowledgeStore: reader, knowledgeCoordinator, referenceContext: refs,
+    conversationStore: conversations, settingsService: { getSettings: () => ({ protectedExcludedGlobs: [], excludedGlobs: [] }) },
+    conversationMemoryCoordinator: new ConversationMemoryCoordinator(connection as never, conversations as never, {} as never) });
+
+  for (const action of ["knowledge", "compact"]) {
+    await writer.setReferenceSourceRevoked("source", false);
+    await reader.refresh();
+    await writer.setReferenceSourceRevoked("source", true);
+    assert.equal(reader.isReferenceSourceRevoked("source"), false);
+    if (action === "knowledge") {
+      await controller.saveKnowledge("answer");
+      assert.match(state.statusMessage?.text ?? "", /このPC上/);
+    } else {
+      assert.equal((await controller.compactActiveConversation("withoutLocal")).status, "blocked");
+    }
+    assert.equal(reader.isReferenceSourceRevoked("source"), true);
+    assert.equal(state.requestState, "idle");
+  }
 });
 
 test("異なるNodeプロセス間でも読込と保存を排他し、終了した所有者のロックを回復する", { timeout: 15_000 }, async t => {
@@ -191,7 +238,7 @@ test("クラウド接続中も、既存のローカル限定ナレッジは新�
   ] } as unknown as NavigatorSessionState;
   const coordinator = new KnowledgeCoordinator(knowledge, {} as never, { getConnectedModel: () => ({ providerId: "copilot", modelId: "cloud" }) } as never,
     { createKnowledgeDraft: async () => { requests++; throw new Error("must not send"); } } as never,
-    { getState: () => state, patchSession: partial => Object.assign(state, partial), getCurrentModelLabel: () => "cloud", getGuidanceContext: () => undefined });
+    { getState: () => state, prepareHistory: async entries => entries, patchSession: partial => Object.assign(state, partial), getCurrentModelLabel: () => "cloud", getGuidanceContext: () => undefined });
   await coordinator.save("answer");
   assert.equal(requests, 0); assert.equal(state.screen, "knowledge_detail"); assert.equal(state.selectedKnowledgeId, record.id);
 });

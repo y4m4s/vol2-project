@@ -118,6 +118,18 @@ test("入力中にエラーが点滅するだけでは、再発にも持続に�
   }
 });
 
+test("診断が消えている間の編集は、持続の回数にも長期化の最終編集時刻にも使わない", () => {
+  const { tracker } = play([[0, shown(error(10))], [89*S, shown()], [89*S, typed(10, 1, 0)],
+    [90*S, typed(10, 1, 0)], [91*S, shown(error(10))]], 136*S);
+  const topic = tracker.getAssessments().find(item => item.kind === "diagnostic");
+  assert.equal(topic?.state, "Calm");
+  assert.deepEqual(topic.groups, ["E"]);
+
+  const steps: Steps = [[0, shown(error(10))], ...[1, 31, 61, 91].map((time): Steps[number] => [time*S, typed(10, 1, 0)]),
+    [298*S, shown()], [299*S, typed(10, 1, 0)], [302*S, shown(error(10))]];
+  assert.equal(play(steps, 304*S).struggling, undefined);
+});
+
 test("再発は、しばらく見えていたエラーが一度消えて戻った場合だけ数える", () => {
   const score = (visible: number, absent: number) => {
     const tracker = new StuckSignalTracker();

@@ -508,7 +508,7 @@ test("reference-local-only conversations become local-only knowledge, drafted on
   const created: { referenceLocalOnly?: boolean; referenceSourceIds?: string[] }[] = [];
   const coordinator = new KnowledgeCoordinator({ getBySourceAdviceId: () => undefined, create: async (input: typeof created[0]) => { created.push(input); return { id: "k" }; } } as never,
     {} as never, { getConnectedModel: () => model } as never, { createKnowledgeDraft: async () => { modelCalls++; return { ok: true, draft: { title: "t", summary: "s", body: "b" } }; } } as never, {
-      getState: () => state, patchSession: patch => Object.assign(state, patch), getCurrentModelLabel: () => "local", getGuidanceContext: () => undefined
+      getState: () => state, prepareHistory: async entries => entries, patchSession: patch => Object.assign(state, patch), getCurrentModelLabel: () => "local", getGuidanceContext: () => undefined
     });
   for (const remote of [model, { providerId: "lmStudio", modelId: "local", endpoint: "http://192.168.0.10:1234" }]) {
     model = remote;

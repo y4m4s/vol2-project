@@ -20,7 +20,10 @@ const originalLoad = loader._load;
 const fileUri = (file: string) => ({ scheme: "file", fsPath: file, toString: () => pathToFileURL(file).href });
 loader._load = (id, parent, isMain) => id === "vscode" ? {
   window: { showOpenDialog: async (options: { canSelectFiles: boolean; canSelectFolders: boolean }) => { openDialogs.push(options); return undefined; },
-    showQuickPick: async (items: { action: string }[]) => { const action = quickPicks.shift(); return items.find(item => item.action === action); },
+    showQuickPick: async (items: { action?: string }[], options?: { canPickMany?: boolean }) => {
+      const action = quickPicks.shift();
+      return options?.canPickMany && action === "select-all" ? items : items.find(item => item.action === action);
+    },
     showWarningMessage: async (_text: string, _options: unknown, accept: string) => accept },
   Uri: { file: fileUri, parse: (uri: string) => fileUri(fileURLToPath(uri)) },
   RelativePattern: class { constructor(public base: unknown, public pattern: unknown) {} },
@@ -328,6 +331,27 @@ test("removing a source that was local-only before revocations were recorded sti
   assert.deepEqual([...h.revoked], ["source"]);
 });
 
+test("reimported attachments honor the shared revocation in the catalog, excerpts and final validation", async t => {
+  const h = await setup(t, false);
+  h.coordinator.activate([h.source], "first");
+  const permitted = await h.coordinator.resolve(context, "TypeScript");
+  assert.equal(permitted[0].localOnly, false);
+  h.revoked.add(h.source.id);
+  await assert.rejects(h.coordinator.validate(permitted, h.coordinator.revision), /更新/);
+  await h.coordinator.remove(h.source.id);
+  quickPicks.push("select-all");
+  await h.coordinator.importLegacy();
+  assert.equal(h.coordinator.sources()[0].id, h.source.id);
+  assert.deepEqual(await h.coordinator.catalog(context, "", false, 8000), []);
+  const [local] = await h.coordinator.resolve(context, "TypeScript", { verifiedLocal: true });
+  assert.equal(local.localOnly, true);
+  await h.coordinator.validate([local], h.coordinator.revision);
+  assert.equal((await h.coordinator.resolve(context, "TypeScript"))[0].localOnly, true);
+  quickPicks.push("external");
+  await h.coordinator.configure(h.source.id);
+  assert.equal((await h.coordinator.catalog(context, "", false, 8000)).length, 1);
+});
+
 test("a revocation that cannot be recorded still applies to the current conversation", async t => {
   const h = await setup(t, false);
   h.revocations.writable = false;
@@ -344,7 +368,7 @@ test("answers without a recorded permission, or with unreadable revocations, sta
   const transmission = (entries: ConversationEntry[]) => h.coordinator.protectHistory(entries)[0].transmissionClass;
   assert.equal(transmission(legacy), "cloudAllowed", "a permitted source in the conversation is enough");
   h.revocations.readable = false;
-  assert.equal(transmission(recorded), "cloudAllowed");
+  assert.equal(transmission(recorded), "localOnly", "a saved attachment cannot override an unreadable shared revocation");
   await h.coordinator.remove("source");
   assert.equal(transmission(recorded), "localOnly");
   h.revocations.readable = true;

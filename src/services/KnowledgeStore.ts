@@ -92,6 +92,7 @@ export class KnowledgeStore implements vscode.Disposable {
   // 全件取得は ViewModel を組み直すたびに走る。書き込みまで結果を使い回す。
   private cachedRecords?: KnowledgeRecord[];
   private cachedRevocations?: Set<string>;
+  private revocationsReadable = true;
 
   public constructor(private readonly storageUri: vscode.Uri) {}
 
@@ -274,7 +275,7 @@ export class KnowledgeStore implements vscode.Disposable {
 
   /** 許可を取り消した添付か。データベースを読めない間は判断できないため undefined。 */
   public isReferenceSourceRevoked(sourceId: string): boolean | undefined {
-    if (!this.db) return undefined;
+    if (!this.db || !this.revocationsReadable) return undefined;
     if (!this.cachedRevocations) {
       const stmt = this.db.prepare("SELECT source_id FROM revoked_reference_sources");
       const ids = new Set<string>();
@@ -499,6 +500,7 @@ export class KnowledgeStore implements vscode.Disposable {
         this.invalidateCache();
         // 起動時に排他を取れず移行を保存できなかった場合も、列・表がそろった状態で変更する。
         this.migrate();
+        this.revocationsReadable = true;
       }
       const db = this.getDb(), previous = db.export();
       try { return await task(); }
@@ -512,7 +514,16 @@ export class KnowledgeStore implements vscode.Disposable {
     }));
   }
 
-  public refresh(): Promise<void> { return this.mutate(async () => {}); }
+  public async refresh(): Promise<void> {
+    try {
+      await this.mutate(async () => {});
+      this.revocationsReadable = true;
+    } catch (error) {
+      // The previous in-memory database may predate a revocation in another window.
+      this.revocationsReadable = false;
+      throw error;
+    }
+  }
 
   private async persist(): Promise<void> {
     if (!this.dbUri) {

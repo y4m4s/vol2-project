@@ -13,6 +13,7 @@ import {
 
 export interface KnowledgeCoordinatorHost {
   getState(): NavigatorSessionState;
+  prepareHistory(entries: ConversationEntry[], streamId?: string): Promise<ConversationEntry[]>;
   patchSession(partial: Partial<NavigatorSessionState>): void;
   getCurrentModelLabel(): string | undefined;
   getGuidanceContext(entryId: string): GuidanceContext | undefined;
@@ -114,24 +115,25 @@ export class KnowledgeCoordinator {
       return;
     }
 
-    const conversation = buildConversationWindow(state, source);
-    if (conversation.some(entry => entry.transmissionClass === "excluded")) {
-      this.host.patchSession({ statusMessage: { kind: "warning", text: "除外された会話を含むため、ナレッジ化を中止しました。" } });
-      return;
-    }
-    // ローカル限定の参照資料は、直近のメッセージに含まれなくても、後の回答へ引き継がれている。
-    const localReferences = state.conversationHistory.filter(entry => entry.transmissionClass !== "excluded" && hasLocalOnlyReference(entry));
-    try { assertConversationDestination([...conversation, ...localReferences], conversationDestination(this.connectionService.getConnectedModel())); }
-    catch (error) {
-      this.host.patchSession({ statusMessage: { kind: "warning", text: (error as Error).message } });
-      return;
-    }
     this.host.patchSession({
       requestState: "saving_knowledge",
       statusMessage: { kind: "info", text: "接続中の AI でアドバイスをナレッジ用に整理しています..." }
     });
     try {
+      const history = await this.host.prepareHistory(state.conversationHistory, state.activeConversationStreamId);
+      const conversation = buildConversationWindow(history, source);
+      if (conversation.some(entry => entry.transmissionClass === "excluded")) {
+        this.host.patchSession({ statusMessage: { kind: "warning", text: "除外された会話を含むため、ナレッジ化を中止しました。" } });
+        return;
+      }
+      // 古い発言の資料も後の回答へ引き継がれる。
+      const localReferences = history.filter(entry => entry.transmissionClass !== "excluded" && hasLocalOnlyReference(entry));
       const model = this.connectionService.getConnectedModel();
+      try { assertConversationDestination([...conversation, ...localReferences], conversationDestination(model)); }
+      catch (error) {
+        this.host.patchSession({ statusMessage: { kind: "warning", text: (error as Error).message } });
+        return;
+      }
       const modelLabel = this.host.getCurrentModelLabel();
       const draftResult = await this.adviceService.createKnowledgeDraft({
         source: { ...source, context: this.host.getGuidanceContext(source.id) },
@@ -228,8 +230,8 @@ function findLatestAssistant(history: ConversationEntry[]): ConversationEntry | 
   return [...history].reverse().find((entry) => entry.role === "assistant");
 }
 
-function buildConversationWindow(state: NavigatorSessionState, source: ConversationEntry): ConversationEntry[] {
-  const sourceIndex = state.conversationHistory.findIndex((entry) => entry.id === source.id);
+function buildConversationWindow(history: ConversationEntry[], source: ConversationEntry): ConversationEntry[] {
+  const sourceIndex = history.findIndex((entry) => entry.id === source.id);
   if (sourceIndex < 0) return [source];
-  return state.conversationHistory.slice(Math.max(0, sourceIndex - 4), Math.min(state.conversationHistory.length, sourceIndex + 3));
+  return history.slice(Math.max(0, sourceIndex - 4), sourceIndex + 3);
 }
