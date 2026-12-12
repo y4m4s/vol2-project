@@ -266,34 +266,11 @@ export class NavigatorController implements vscode.Disposable {
       this.connectionService, conversationStore, this.usageMeter, this.diagnostic
     );
     this.requestPlanCoordinator = new RequestPlanCoordinator(
-      this.contextCollector,
-      this.requestPlanner,
       this.settingsService,
       {
-        getState: () => this.sessionStore.getState(),
         patchSession: (partial) => this.patchSession(partial),
-        rememberSelectionContext: (preview) => this.rememberSelectionContext(preview),
-        collectGuidanceContextForDepth: (settings, assistanceDepth, baseContext) =>
-          this.collectGuidanceContextForDepth(settings, assistanceDepth, baseContext),
-        getVisibleAdditionalContext: (state) => this.getVisibleAdditionalContext(state),
         getModelProfile: () => deriveModelProfile(this.connectionService.getConnectedModel()?.profileSource),
         getProviderId: () => this.connectionService.getProviderId(),
-        getAutomaticObservation: () => {
-          const event = this.adviceScheduler.getTriggerSnapshot();
-          const observation = this.contextCollector.collectAutomaticObservation(event);
-          const key = event.signals.find(signal => signal.reason === "stuck_reevaluation")?.topicKey;
-          const topic = key ? this.currentLearningTopic(key) : undefined;
-          if (observation && topic) observation.struggle = struggleObservation(topic);
-          return observation;
-        },
-        resolveReferenceContext: async (context, question) => {
-          if (!this.referenceContext) return context;
-          const resolved = await this.referenceContext.resolve(context, question, {
-            activePath: context.activeFilePath, verifiedLocal: this.isConnectedModelVerifiedLocal()
-          });
-          const { sent, withheld } = splitReferencesForDestination(resolved, this.isConnectedModelVerifiedLocal());
-          return { ...context, referenceDocuments: sent, withheldReferenceDocuments: withheld, referenceRevision: this.referenceContext.revision };
-        },
         getPromptExtras: (context, plan, userPrompt) => ({
           conversationMemory: plan.kind === "always" || this.sessionStore.getState().screen === "main" ? undefined : this.conversationMemoryCoordinator.preview(
             this.settingsService.getSettings(), this.protectReferenceHistory(this.sessionStore.getState().conversationHistory), this.sessionStore.getState().activeConversationStreamId),
@@ -453,14 +430,12 @@ export class NavigatorController implements vscode.Disposable {
       vscode.workspace.onDidOpenTextDocument((document) => {
         this.contextCollector.primeDocument(document);
         this.stuckDetection?.noteDiagnostics([document.uri]);
-        this.invalidateRequestPlan();
       }),
       vscode.workspace.onDidCloseTextDocument((document) => {
         this.stuckDetection?.releaseDocument(document.uri);
         this.automaticFocusByFile.delete(document.uri.fsPath);
         this.automaticOverviewByFile.delete(document.uri.fsPath);
         this.contextCollector.releaseDocument(document.uri);
-        this.invalidateRequestPlan();
       }),
       vscode.window.onDidChangeTextEditorSelection((event) => {
         this.stuckDetection?.noteSelection(event.textEditor.document);
@@ -481,16 +456,11 @@ export class NavigatorController implements vscode.Disposable {
           if (!this.adviceScheduler.getTriggerSnapshot().signals.length) this.contextCollector.resetAutomaticDiagnosticsBaseline();
           this.refreshContextPreview();
           this.adviceScheduler.handleActivity("text_edit");
-        } else {
-          this.invalidateRequestPlan();
         }
       }),
       vscode.languages.onDidChangeDiagnostics((event) => {
         this.stuckDetection?.noteDiagnostics(event.uris);
-        if (!this.hasActiveDocumentDiagnosticChange(event.uris)) {
-          this.invalidateRequestPlan();
-          return;
-        }
+        if (!this.hasActiveDocumentDiagnosticChange(event.uris)) return;
         this.refreshContextPreview();
         // 同じ内容の再発行では助言を動かさない。ユーザーが何も触らなくても起きるため。
         const activeUri = vscode.window.activeTextEditor?.document.uri;
@@ -498,12 +468,7 @@ export class NavigatorController implements vscode.Disposable {
           this.adviceScheduler.handleActivity("diagnostics_change");
         }
       }),
-      vscode.workspace.onDidCreateFiles(() => this.invalidateRequestPlan()),
-      vscode.workspace.onDidDeleteFiles(() => this.invalidateRequestPlan()),
-      vscode.workspace.onDidRenameFiles(() => {
-        this.stuckDetection?.noteBulkChange();
-        this.invalidateRequestPlan();
-      }),
+      vscode.workspace.onDidRenameFiles(() => this.stuckDetection?.noteBulkChange()),
       vscode.lm.onDidChangeChatModels(() => {
         void this.connectionSettingsCoordinator.refreshCopilotModelOptions();
       })
@@ -526,7 +491,6 @@ export class NavigatorController implements vscode.Disposable {
   public getViewModel(): NavigatorViewModel {
     const state = this.sessionStore.getState();
     const settings = this.settingsService.getSettings();
-    const currentRequestPlan = this.requestPlanCoordinator.getCurrentPlan(state);
     const testedProviderModels = this.connectionService.getTestedModels?.(settings) ?? [];
 
     return {
@@ -580,7 +544,6 @@ export class NavigatorController implements vscode.Disposable {
       pendingFeedbackRating: state.pendingFeedbackRating,
       pendingFeedbackHasComparison: Boolean(state.pendingFeedbackEntryId &&
         this.feedbackStore.learningHistory?.hasComparisonAnswer?.(state.pendingFeedbackEntryId)),
-      currentRequestPlan,
       settings,
       learningProfile: this.getLearningProfile(),
       learningHistory: this.feedbackStore.learningHistory
@@ -716,10 +679,6 @@ export class NavigatorController implements vscode.Disposable {
         this.patchSession({ requestState: "idle" });
       }
     }
-  }
-
-  public async refreshCurrentRequestPlan(userPrompt?: string, additionalContext?: string): Promise<void> {
-    await this.requestPlanCoordinator.refresh(userPrompt, additionalContext);
   }
 
   public async openReferencedFile(displayPath: string, line?: number): Promise<void> {
@@ -870,7 +829,6 @@ export class NavigatorController implements vscode.Disposable {
     if (this.sessionStore.getState().requestState !== "idle") return;
     await this.feedbackStore.learningHistory?.clear();
     this.learningResolutionIds.clear();
-    this.invalidateRequestPlan();
     this.patchSession({ statusMessage: { kind: "info", text: "学習支援の履歴を削除しました。" } });
   }
 
@@ -883,8 +841,6 @@ export class NavigatorController implements vscode.Disposable {
     await this.learningProfileService.saveProfile(profile);
     this.stuckDetection?.refresh();
     this.learningSupport?.invalidateSuggestion();
-    // 送信予定の「学習プロファイル」の表示は、保存したプロファイルで作り直す。
-    this.invalidateRequestPlan();
     this.patchSession({ statusMessage: { kind: "info", text: "学習プロファイルを保存しました。" } });
   }
 
@@ -1114,7 +1070,6 @@ export class NavigatorController implements vscode.Disposable {
       if (scope === "concept" && stuck.comparison && this.learningProfileService) {
         const target = toLanguageFamily(vscode.window.activeTextEditor?.document.languageId);
         await this.learningProfileService.dismissConcept(dismissedConceptKey(target, stuck.comparison.conceptId));
-        this.invalidateRequestPlan();
       }
       this.learningSupport?.dismiss(stuck.topicKey);
       return;
@@ -1125,7 +1080,6 @@ export class NavigatorController implements vscode.Disposable {
     this.learningSuggestion = undefined;
     if (scope === "concept" && this.learningProfileService) {
       await this.learningProfileService.dismissConcept(dismissedConceptKey(suggestion.targetLanguageId, suggestion.conceptId));
-      this.invalidateRequestPlan();
       this.patchSession({ statusMessage: { kind: "info", text: "この内容の比較は今後提案しません。設定の「学習プロファイル」から戻せます。" } });
       return;
     }
@@ -1333,7 +1287,6 @@ export class NavigatorController implements vscode.Disposable {
     if (revision !== this.lastReferenceRevision) {
       this.lastReferenceRevision = revision;
       this.lastAutomaticStopNotice = undefined;
-      this.requestPlanCoordinator.invalidate();
     }
     this.didChangeStateEmitter.fire();
   }
@@ -2362,15 +2315,9 @@ export class NavigatorController implements vscode.Disposable {
   }
 
   private refreshContextPreview(): void {
-    this.requestPlanCoordinator.invalidate();
     this.patchSession({
       contextPreview: this.rememberSelectionContext(this.contextCollector.collectPreview())
     });
-  }
-
-  private invalidateRequestPlan(): void {
-    this.requestPlanCoordinator.invalidate();
-    this.didChangeStateEmitter.fire();
   }
 
   /**
@@ -2660,7 +2607,6 @@ export class NavigatorController implements vscode.Disposable {
     }
     this.unavailableSharedStores?.delete("knowledge");
     this.knowledgeRestoreOffered = false;
-    this.requestPlanCoordinator.invalidate();
     this.didChangeStateEmitter.fire();
     await vscode.window.showInformationMessage(restored
       ? "ナレッジDBを復元しました。外部AIに送る添付は、利用設定で「外部AIへの送信を許可」を選び直してください。"

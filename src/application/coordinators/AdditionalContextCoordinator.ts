@@ -238,7 +238,7 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
     if (!excerpts.length) return;
     if (!vscode.workspace.isTrusted) throw new ReferenceContextError("ワークスペースを信頼してから参照資料を利用してください。");
     if (this.pending) await this.pending;
-    const stale = () => new ReferenceContextError("参照資料または許可設定が更新されました。送信内容を確認してもう一度お試しください。");
+    const stale = () => new ReferenceContextError("参照資料または許可設定が更新されました。添付資料とその利用設定を確認して、もう一度お試しください。");
     if (revision !== this.revision || this.dirty) throw stale();
     const sources = this.effectiveSources();
     const targets = new Map<string, { source: ContextSource; documents: Map<string, ReferenceDocument> }>();

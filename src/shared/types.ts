@@ -357,8 +357,6 @@ export interface RequestPlanSnapshot {
   /** Sticky provenance: derived answers and summaries remain local-only. */
   referenceLocalOnly?: boolean;
   referenceDocuments?: ReferenceProvenance[];
-  previewInput?: string;
-  previewAdditionalContext?: string;
   kind: GuidanceKind;
   assistanceDepth?: AssistanceDepth;
   slashCommand?: SlashCommand;
@@ -546,7 +544,6 @@ export interface NavigatorViewModel {
   pendingFeedbackEntryId?: string;
   pendingFeedbackRating?: FeedbackRating;
   pendingFeedbackHasComparison?: boolean;
-  currentRequestPlan: RequestPlanSnapshot;
   settings: NavigatorSettings;
   /** 学習プロファイル（globalState）。設定画面の「学習プロファイル」で編集する */
   learningProfile?: LearningProfile;

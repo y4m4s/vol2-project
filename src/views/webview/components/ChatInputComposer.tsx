@@ -15,7 +15,6 @@ import {
 } from "./SlashCommandSuggest";
 import { useAutoResizeTextarea } from "../hooks/useAutoResizeTextarea";
 import { getSelectionLabel } from "../utils/labelUtils";
-import { RequestPlanDisclosure } from "./RequestPlanDisclosure";
 import { GuidanceProgressToast } from "./GuidanceProgressToast";
 
 interface ChatInputComposerProps {
@@ -92,8 +91,7 @@ export function ChatInputComposer({ resetKey }: ChatInputComposerProps) {
   }, [slashCommandQuery, slashCommandMenuOpen]);
 
   useEffect(() => {
-    // スラッシュ候補と追加コンテキストパネルを同時に開かない。
-    // 両方開くと入力エリアが肥大化し、フッター(送信ボタン)が画面外へ押し出されるため。
+    // 入力欄の上に重ねるパネルは一度に1つだけ表示する。
     if (slashCommandMenuOpen) {
       setAdditionalContextOpen(false);
     }
@@ -275,7 +273,7 @@ export function ChatInputComposer({ resetKey }: ChatInputComposerProps) {
       {hasOpenPanel && <div className="chat-input-backdrop" onClick={closeOverlays} />}
 
       <div className={`chat-input-area ${hasOpenPanel ? "has-overlay" : ""}`}>
-        {/* スラッシュ候補・追加コンテキストは入力ボックスの上に浮かせ、main の内容を押し上げない */}
+        {/* パネルは入力ボックスの上に重ね、入力エリアの高さを変えない。 */}
         <div className="chat-input-overlays">
         {isAdditionalContextOpen && (
           <AdditionalContextPanel
@@ -299,7 +297,6 @@ export function ChatInputComposer({ resetKey }: ChatInputComposerProps) {
       </div>
 
       <div className="chat-input-wrap">
-        <RequestPlanDisclosure userPrompt={inputText} additionalContext={additionalContextDraft} />
         {contextPreview.selectedTextPreview && (
           <div className="chat-selected-context" title={contextPreview.selectedTextPreview}>
             <span className="material-symbols-outlined">code</span>

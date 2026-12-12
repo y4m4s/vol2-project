@@ -21,12 +21,8 @@ test("routing settings reject malformed modes, thresholds and provider ids", () 
   }
 });
 
-test("送信予定の入力を保持し、型不正や上限超過を拒否する", () => {
-  const message = { type: "refreshRequestPlan", userPrompt: "/flow", additionalContext: "draft" };
-  assert.deepEqual(parseWebviewMessage(message), message);
-  assert.equal(parseWebviewMessage({ ...message, userPrompt: 42 }), undefined);
-  assert.equal(parseWebviewMessage({ ...message, userPrompt: "x".repeat(20001) }), undefined);
-  assert.equal(parseWebviewMessage({ ...message, additionalContext: "x".repeat(10001) }), undefined);
+test("削除した事前プレビューのメッセージを拒否する", () => {
+  assert.equal(parseWebviewMessage({ type: "refreshRequestPlan", userPrompt: "/flow", additionalContext: "draft" }), undefined);
 });
 
 test("accepts a bounded ask message", () => {
@@ -108,8 +104,7 @@ test("accepts OrcaRouter settings and bounds API keys", () => {
   assert.equal(parseWebviewMessage({ type: "setOrcaRouterApiKey", apiKey: "x".repeat(501) }), undefined);
 });
 
-test("送信計画の更新とワークスペース相対の参照ファイルを受け入れる", () => {
-  assert.deepEqual(parseWebviewMessage({ type: "refreshRequestPlan" }), { type: "refreshRequestPlan" });
+test("ワークスペース相対の参照ファイルを受け入れる", () => {
   assert.deepEqual(
     parseWebviewMessage({ type: "openReferencedFile", path: "src/services/AdviceService.ts", line: 42 }),
     { type: "openReferencedFile", path: "src/services/AdviceService.ts", line: 42 }
