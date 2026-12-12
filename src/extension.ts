@@ -6,7 +6,7 @@ import { GUIDANCE_POLICY_REVISION } from "./services/PromptBuilder";
 import { AdviceScheduler } from "./services/AdviceScheduler";
 import { ConversationStore } from "./services/ConversationStore";
 import { ConnectionService } from "./services/ConnectionService";
-import { KnowledgeStore } from "./services/KnowledgeStore";
+import { KnowledgeStore, RESTORE_KNOWLEDGE_BACKUP_COMMAND } from "./services/KnowledgeStore";
 import { FeedbackStore } from "./services/FeedbackStore";
 import { ProviderEvaluationStore } from "./services/ProviderEvaluationStore";
 import { LmStudioClient } from "./services/LmStudioClient";
@@ -98,6 +98,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
     vscode.commands.registerCommand("aiPairNavigator.askForGuidance", async () => {
       await controller.askForGuidance();
+    }),
+    vscode.commands.registerCommand(RESTORE_KNOWLEDGE_BACKUP_COMMAND, async () => {
+      await controller.restoreKnowledgeBackup();
     }),
     vscode.commands.registerCommand("aiPairNavigator.compactContextLocal", async () => {
       await runMemoryCompactionCommand(controller, "local");

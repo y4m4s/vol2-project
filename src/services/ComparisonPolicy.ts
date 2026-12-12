@@ -235,8 +235,12 @@ function parseCompareArguments(userPrompt: string | undefined, target?: Language
     const token = /^\S+/.exec(rest)![0];
     const languageId = matchLanguageToken(token);
     if (!languageId) break;
+    const tail = rest.slice(token.length).trimStart();
+    // A spaced language name can also be the start of a comparison sentence.
+    if (/^(?:で|を|と|の|みたいな|に相当|風に|や|・|、|比較|vs\b)/i.test(tail) &&
+      detectExplicitComparison(rest, target).explicit) break;
     languageIds.add(languageId);
-    rest = rest.slice(token.length).trimStart();
+    rest = tail;
   }
   const requested = detectExplicitComparison(rest, target);
   if (requested.explicit) {

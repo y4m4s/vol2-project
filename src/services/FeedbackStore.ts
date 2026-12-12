@@ -382,7 +382,7 @@ export class FeedbackStore implements vscode.Disposable {
 
         throw error;
       }
-    }, signal));
+    }, signal), signal);
   }
 
   public refresh(signal?: AbortSignal): Promise<void> { return this.mutate(async () => {}, signal); }

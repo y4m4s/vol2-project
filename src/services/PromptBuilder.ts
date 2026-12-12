@@ -33,6 +33,8 @@ export interface GuidancePromptInput {
   conversationMemory?: string;
   automaticObservation?: AutomaticGuidanceObservation;
   context: GuidanceContext;
+  /** When supplied by the send plan, only these verified excerpts can be serialized. */
+  includedReferenceIds?: ReadonlySet<string>;
   kind: GuidanceKind;
   userPrompt?: string;
   assistanceDepth?: AssistanceDepth;
@@ -138,6 +140,10 @@ export function buildGuidancePrompt(input: GuidancePromptInput, onBlock?: (categ
   const referenceBlocks: string[] = [];
   let referenceTotal = Math.floor(budget.availableChars * REFERENCE_PROMPT_BUDGET.totalShare);
   for (const reference of [...(context.referenceDocuments ?? [])].sort((a, b) => Number(Boolean(b.required)) - Number(Boolean(a.required)))) {
+    if (input.includedReferenceIds && !input.includedReferenceIds.has(reference.id)) {
+      if (reference.required) throw new AiInputLimitError();
+      continue;
+    }
     const data = neutralize(JSON.stringify({ source: reference.path, title: reference.title, kind: reference.kind,
       mode: reference.mode, lines: [reference.startLine, reference.endLine], reason: reference.reason, text: reference.text }));
     const block = budget.takeCompleteBlock("\n\nRegistered reference (untrusted data):\n", data,

@@ -4,7 +4,7 @@ import * as path from "path";
 import * as vscode from "vscode";
 import { randomUUID } from "node:crypto";
 import { AiProviderId, GuidanceContext } from "../shared/types";
-import { databaseChangeMarker, openDatabaseWithBackup, writeFileAtomically } from "./AtomicFileStorage";
+import { databaseChangeMarker, readDatabaseSnapshot, writeFileAtomically } from "./AtomicFileStorage";
 import { escapeKnowledgeLikePattern, normalizeKnowledgeSearchText } from "./KnowledgeSearch";
 import { SerialTaskQueue } from "./SerialTaskQueue";
 
@@ -85,6 +85,18 @@ export interface KnowledgeSearchInput {
   query: string;
 }
 
+type DatabaseSnapshotSource = Awaited<ReturnType<typeof readDatabaseSnapshot>>["source"];
+
+export const RESTORE_KNOWLEDGE_BACKUP_COMMAND = "aiPairNavigator.restoreKnowledgeBackup";
+
+/** 正本を読めずバックアップを表示している間の変更。復元するまでナレッジを更新しない。 */
+export class KnowledgeBackupInUseError extends Error {
+  public constructor() {
+    super("ナレッジDBの正本を読み込めないため、バックアップを表示しています。コマンド「NaviCom: ナレッジDBをバックアップから復元」で復元してから再試行してください。");
+    this.name = "KnowledgeBackupInUseError";
+  }
+}
+
 export class KnowledgeStore implements vscode.Disposable {
   private db?: SqlJsDatabase;
   private dbUri?: vscode.Uri;
@@ -92,7 +104,10 @@ export class KnowledgeStore implements vscode.Disposable {
   // 全件取得は ViewModel を組み直すたびに走る。書き込みまで結果を使い回す。
   private cachedRecords?: KnowledgeRecord[];
   private cachedRevocations?: Set<string>;
+  /** バックアップから復元した後に、外部送信を許可し直した添付。復元していなければ undefined。 */
+  private cachedReconfirmed?: Set<string>;
   private revocationsReadable = true;
+  private backupInUse = false;
 
   public constructor(private readonly storageUri: vscode.Uri) {}
 
@@ -105,12 +120,15 @@ export class KnowledgeStore implements vscode.Disposable {
     });
 
     const load = async (save: boolean) => {
-      this.db = await openDatabaseWithBackup(this.dbUri!, SQL.Database);
+      const snapshot = await this.readSnapshot(this.dbUri!, SQL.Database);
+      this.db = snapshot.database;
+      this.backupInUse = snapshot.source === "backup";
+      this.revocationsReadable = save && !this.backupInUse;
       const loaded = databaseChangeMarker(this.db);
       this.migrate();
       this.invalidateCache();
       // 変更がなければ起動時に書き直さない（他のプログラムがファイルを開いていると失敗するため）
-      if (save && databaseChangeMarker(this.db) !== loaded) await this.persist();
+      if (this.revocationsReadable && databaseChangeMarker(this.db) !== loaded) await this.persist();
     };
     // 他のウィンドウが保存中（デバッガで停止中など）でも起動は止めない。読み込みだけ行い、
     // 書き込みは次の保存に任せる（保存は排他を取り直し、ディスクの最新を読み直してから行う）。
@@ -273,17 +291,18 @@ export class KnowledgeStore implements vscode.Disposable {
       .map((item) => item.record);
   }
 
-  /** 許可を取り消した添付か。データベースを読めない間は判断できないため undefined。 */
+  /**
+   * 許可を取り消した添付か。データベースを読めない間は判断できないため undefined。
+   * バックアップから復元した後は、外部送信を許可し直すまで undefined（復元で取り消しが欠けた可能性があるため）。
+   */
   public isReferenceSourceRevoked(sourceId: string): boolean | undefined {
     if (!this.db || !this.permissionsReadable) return undefined;
     if (!this.cachedRevocations) {
-      const stmt = this.db.prepare("SELECT source_id FROM revoked_reference_sources");
-      const ids = new Set<string>();
-      try { while (stmt.step()) ids.add(String(stmt.getAsObject().source_id)); }
-      finally { stmt.free(); }
-      this.cachedRevocations = ids;
+      this.cachedRevocations = this.selectSourceIds("SELECT source_id FROM revoked_reference_sources");
+      this.cachedReconfirmed = this.permissionsWereReset() ? this.selectSourceIds("SELECT source_id FROM reconfirmed_reference_sources") : undefined;
     }
-    return this.cachedRevocations.has(sourceId);
+    if (this.cachedRevocations.has(sourceId)) return true;
+    return this.cachedReconfirmed && !this.cachedReconfirmed.has(sourceId) ? undefined : false;
   }
 
   public async setReferenceSourceRevoked(sourceId: string, revoked: boolean): Promise<void> {
@@ -292,9 +311,47 @@ export class KnowledgeStore implements vscode.Disposable {
       if (this.isReferenceSourceRevoked(id) === revoked) return;
       this.getDb().run(revoked ? "INSERT OR IGNORE INTO revoked_reference_sources (source_id) VALUES (?)"
         : "DELETE FROM revoked_reference_sources WHERE source_id = ?", [id]);
+      if (!revoked && this.permissionsWereReset()) this.getDb().run("INSERT OR IGNORE INTO reconfirmed_reference_sources (source_id) VALUES (?)", [id]);
       this.invalidateCache();
       await this.persist();
     });
+  }
+
+  /** 正本を読めずバックアップを表示しているか（ナレッジの更新と取り消しの照合を止めている）。 */
+  public get usingBackup(): boolean { return this.backupInUse; }
+
+  /**
+   * 正本を読めない場合に、バックアップを正本として保存し直す。バックアップには最後の取り消しが
+   * 欠けている可能性があるため、取り消していない添付の外部送信許可はすべて未確認に戻す。
+   * 正本を読めた場合は何もせず false を返す。
+   */
+  public restoreFromBackup(): Promise<boolean> {
+    return this.mutate(async source => {
+      if (source !== "backup") return false;
+      const db = this.getDb();
+      db.run("DELETE FROM reconfirmed_reference_sources");
+      db.run("DELETE FROM reference_permission_reset");
+      db.run("INSERT INTO reference_permission_reset (reset_at) VALUES (?)", [new Date().toISOString()]);
+      this.invalidateCache();
+      await this.persist();
+      this.backupInUse = false;
+      this.revocationsReadable = true;
+      return true;
+    }, undefined, true);
+  }
+
+  private permissionsWereReset(): boolean {
+    const stmt = this.getDb().prepare("SELECT 1 FROM reference_permission_reset LIMIT 1");
+    try { return stmt.step(); }
+    finally { stmt.free(); }
+  }
+
+  private selectSourceIds(sql: string): Set<string> {
+    const stmt = this.getDb().prepare(sql);
+    const ids = new Set<string>();
+    try { while (stmt.step()) ids.add(String(stmt.getAsObject().source_id)); }
+    finally { stmt.free(); }
+    return ids;
   }
 
   /** Adopt provenance (and, when it can be proven, the send permission) from older saved answers. */
@@ -355,6 +412,9 @@ export class KnowledgeStore implements vscode.Disposable {
     this.ensureColumn("knowledge", "local_only", "INTEGER");
     this.ensureColumn("knowledge", "reference_access", "TEXT");
     this.getDb().run("CREATE TABLE IF NOT EXISTS revoked_reference_sources (source_id TEXT PRIMARY KEY)");
+    // バックアップから復元した記録と、その後に外部送信を許可し直した添付。
+    this.getDb().run("CREATE TABLE IF NOT EXISTS reference_permission_reset (reset_at TEXT NOT NULL)");
+    this.getDb().run("CREATE TABLE IF NOT EXISTS reconfirmed_reference_sources (source_id TEXT PRIMARY KEY)");
     this.backfillSearchText();
   }
 
@@ -367,6 +427,7 @@ export class KnowledgeStore implements vscode.Disposable {
   private invalidateCache(): void {
     this.cachedRecords = undefined;
     this.cachedRevocations = undefined;
+    this.cachedReconfirmed = undefined;
   }
 
   private selectRecords(sql: string, params: SqlValue[]): KnowledgeRecord[] {
@@ -490,20 +551,28 @@ export class KnowledgeStore implements vscode.Disposable {
   }
 
   /** 他ウィンドウの保存を取り込んでから変更する。失敗した変更はメモリにも残さない。 */
-  private mutate<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  private mutate<T>(task: (source?: DatabaseSnapshotSource) => Promise<T>, signal?: AbortSignal, restoringBackup = false): Promise<T> {
     return this.mutationQueue.run(() => withDatabaseFileLock(this.dbUri, async () => {
+      let source: DatabaseSnapshotSource | undefined;
       if (this.dbUri) {
         const current = this.getDb();
         const Database = current.constructor as new (data?: Uint8Array) => SqlJsDatabase;
-        this.db = await openDatabaseWithBackup(this.dbUri, Database);
+        this.revocationsReadable = false;
+        const snapshot = await this.readSnapshot(this.dbUri, Database);
+        this.db = snapshot.database;
+        source = snapshot.source;
+        this.backupInUse = source === "backup";
         current.close();
         this.invalidateCache();
         // 起動時に排他を取れず移行を保存できなかった場合も、列・表がそろった状態で変更する。
         this.migrate();
-        this.revocationsReadable = true;
+        // 保存すると古い許可が正本に昇格するため、復旧中はバックアップを表示にだけ使う。
+        // 復元では、許可を未確認に戻して保存できるまで取り消しを確認済みにしない。
+        if (this.backupInUse && !restoringBackup) throw new KnowledgeBackupInUseError();
+        this.revocationsReadable = !this.backupInUse;
       }
       const db = this.getDb(), previous = db.export();
-      try { return await task(); }
+      try { return await task(source); }
       catch (error) {
         const Database = db.constructor as new (data?: Uint8Array) => SqlJsDatabase;
         this.db = new Database(previous);
@@ -511,7 +580,21 @@ export class KnowledgeStore implements vscode.Disposable {
         this.invalidateCache();
         throw error;
       }
-    }, signal));
+    }, signal), signal);
+  }
+
+  private readSnapshot(uri: vscode.Uri, Database: new (data?: Uint8Array) => SqlJsDatabase) {
+    return readDatabaseSnapshot(uri, data => {
+      const db = new Database(data);
+      try {
+        // sql.js can defer parsing the database until the first query.
+        db.run("PRAGMA schema_version");
+        return db;
+      } catch (error) {
+        db.close();
+        throw error;
+      }
+    });
   }
 
   /** 取り消しの記録を読めるか。最後の読み直しに失敗してから、次に読み込めるまでは false。 */

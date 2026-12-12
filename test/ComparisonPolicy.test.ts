@@ -141,6 +141,17 @@ test("学習中の言語への言及は、指定された言語の数に含め�
   assert.equal(result.action === "background" && result.background.compareLanguageId, "php");
 });
 
+test("/compare の比較文では、空白があっても学習中の言語を比較先に数えない", () => {
+  for (const prompt of ["TypeScript と Python の違いを教えて", "Python と TypeScript の違いを教えて",
+    "Python と比べてこの型を説明して"]) {
+    const result = resolve({ profile: PHP_AND_PYTHON, slashCommand: "compare", userPrompt: prompt });
+    assert.equal(result.action === "background" && result.background.compareLanguageId, "python");
+    assert.equal(result.action === "background" && result.userPrompt, prompt);
+  }
+  const same = resolve({ slashCommand: "compare", userPrompt: "TypeScript と比べて" });
+  assert.equal(same.action === "notice" && same.reason, "same_as_target");
+});
+
 test("学習中の言語と同じ言語は比較に使わない", () => {
   const tsUser = profile({ knownLanguages: [{ languageId: "typescript", level: "advanced" }] });
   const command = resolve({ profile: tsUser, slashCommand: "compare", userPrompt: "ts" });

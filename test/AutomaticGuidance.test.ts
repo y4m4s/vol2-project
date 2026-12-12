@@ -7,6 +7,7 @@ import type { AutoAdviceTriggerEvent } from "../src/services/AdviceScheduler";
 import type { GuidanceRequestResult } from "../src/services/AdviceService";
 import { RequestPlanner, type PreparedGuidanceRequest } from "../src/services/RequestPlanner";
 import type { GuidanceRequestInput } from "../src/services/AdviceService";
+import { buildGuidancePromptMessages } from "../src/services/PromptBuilder";
 import type { AiProviderId, AssistanceDepth, GuidanceContext, NavigatorSessionState, NavigatorSettings } from "../src/shared/types";
 import { classifyRoutingTask } from "../src/shared/adaptiveProviderRouting";
 import { ReferenceContextError, type ReferenceAction, type ReferenceExcerpt, type ContextSource } from "../src/shared/referenceContext";
@@ -374,6 +375,35 @@ test("a verified local destination receives local-only references and keeps the 
   const entry = h.store.get(h.state.activeConversationStreamId!)?.entries.at(-1);
   assert.equal(entry?.transmissionClass, "localOnly");
   assert.equal(entry?.requestPlan?.referenceLocalOnly, true);
+});
+
+test("a local excerpt omitted by the input budget adds no persistent attachment restriction", async t => {
+  const prompts: string[] = [];
+  const h = await lifecycleHarness(async input => {
+    prompts.push(buildGuidancePromptMessages({
+      ...input, modelProfile: { delimiter: "xml", contextBudget: 200000, terse: false }
+    }).userPrompt);
+    return { ok: true, text: "助言", focus: "review" };
+  });
+  t.after(h.dispose);
+  const internals = h.driver as unknown as { connectionService: Record<string, unknown> };
+  Object.assign(internals.connectionService, { getProviderId: () => "ollama",
+    getConnectedModel: () => ({ providerId: "ollama", modelId: "test", endpoint: "http://127.0.0.1:11434" }) });
+  const omitted = { ...localOnlyReference(), text: "OMITTED_EXCERPT " + "example ".repeat(4000) };
+  const sent = { ...localOnlyReference(), id: "doc:2", sourceId: "included", localOnly: false };
+  const validated: string[] = [];
+  Object.assign(h.driver, { referenceContext: { revision: 1, protectHistory: (entries: unknown) => entries,
+    resolve: async () => [omitted, sent],
+    validate: async (excerpts: ReferenceExcerpt[]) => { validated.push(...excerpts.map(doc => doc.id)); } } });
+  await h.driver.handleAutomaticGuidance();
+  const saved = h.store.get(h.state.activeConversationStreamId!)?.entries.at(-1);
+  assert.equal(saved?.transmissionClass, "localOnly", "the reply still came from a local model");
+  assert.equal(saved?.requestPlan?.referenceLocalOnly, false);
+  assert.deepEqual(saved?.requestPlan?.referenceSourceIds, [sent.sourceId]);
+  assert.deepEqual(saved?.requestPlan?.referenceDocuments?.map(doc => [doc.id, doc.included]), [[omitted.id, false], [sent.id, true]]);
+  assert.deepEqual(validated, [sent.id]);
+  assert.equal(prompts.length, 1);
+  assert.doesNotMatch(prompts[0], /OMITTED_EXCERPT/);
 });
 
 test("automatic reference stops are announced once, while unexpected errors still propagate", async t => {
