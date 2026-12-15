@@ -57,7 +57,12 @@ export function S05KnowledgeDetail() {
         </div>
       )}
 
-      {detail.localOnly && <div className="knowledge-detail-section">
+      {detail.referenceRestriction ? <div className="knowledge-detail-section">
+        <div className="knowledge-panel-title">{detail.referenceRestriction === "verifiedLocal" ? "利用範囲: このPC上のローカルLLM限定" : "利用範囲: 添付資料の許可を確認できる場合のみ"}</div>
+        <div>{detail.referenceRestriction === "verifiedLocal"
+          ? "ローカル限定の、または外部送信の許可を取り消した添付資料を使った会話から作成しました。このPC上のローカルLLM（localhost等のLM Studio・Ollama）の接続中にだけ回答に再利用します。"
+          : "添付資料の送信許可の記録がない以前のナレッジです。このPC上のローカルLLMの接続中か、元の添付が付いた会話でだけ回答に再利用します。"}</div>
+      </div> : detail.localOnly && <div className="knowledge-detail-section">
         <div className="knowledge-panel-title">利用範囲: ローカル限定</div>
         <div>有効化後も、ローカルLLM（LM Studio・Ollama）の接続中にだけ回答に再利用します。</div>
       </div>}

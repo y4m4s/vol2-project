@@ -36,6 +36,8 @@ export interface LanguageConcept {
   messageExclude?: RegExp;
   /** 選択範囲・カーソル行にこれがあれば、候補かつ裏付けありとする */
   codePattern?: RegExp;
+  /** TSX needs stronger syntax evidence where angle brackets can open a JSX element. */
+  tsxCodePattern?: RegExp;
   /** 質問文にこれがあれば候補。裏付けは、周辺のコード（カーソル付近）に codePattern があること */
   questionPattern?: RegExp;
   counterparts: Partial<Record<LanguageFamilyId, ConceptCounterpart>>;
@@ -146,6 +148,7 @@ export const LANGUAGE_CONCEPTS: readonly LanguageConcept[] = [
     diagnosticCodes: ["2314", "2344", "2558", "2707"],
     messagePattern: /type argument|Type parameter|generic/i,
     codePattern: /<\s*[A-Z]\w*\s*(?:extends\b|,|>)/,
+    tsxCodePattern: /\b(?:function|class|interface|type)\s+[\w$]+\s*<\s*[A-Z]\w*\b|\b(?!return\b|yield\b|throw\b)[\w$]+<\s*[A-Z]\w*\s*>\s*\(|<\s*[A-Z]\w*\s*(?:,|\s+extends\s+[^<>]+)>\s*\(/,
     questionPattern: /ジェネリクス|ジェネリック|generics?|型引数|型パラメータ/i,
     counterparts: {
       javascript: { support: "none", note: "JavaScript には静的な型がない" },

@@ -357,8 +357,6 @@ export interface RequestPlanSnapshot {
   /** Sticky provenance: derived answers and summaries remain local-only. */
   referenceLocalOnly?: boolean;
   referenceDocuments?: ReferenceProvenance[];
-  previewInput?: string;
-  previewAdditionalContext?: string;
   kind: GuidanceKind;
   assistanceDepth?: AssistanceDepth;
   slashCommand?: SlashCommand;
@@ -438,6 +436,8 @@ export interface ConversationStreamListItem {
 export interface NavigatorStatusMessage {
   /** Identifies request notifications without matching their displayed text. */
   scope?: "guidance";
+  /** Identifies one occurrence, so the same text announced again is shown again. */
+  revision?: number;
   kind: "info" | "warning" | "error";
   text: string;
   action?: "openConnectionSettings";
@@ -466,6 +466,8 @@ export interface KnowledgeListItem {
 }
 
 export interface KnowledgeDetailViewData extends KnowledgeListItem {
+  /** verifiedLocal: このPC上のローカルLLMだけで再利用 / unknown: 添付資料の送信許可を確認できない旧データ */
+  referenceRestriction?: "verifiedLocal" | "unknown";
   body: string;
   createdAt: string;
   sourceConversation?: ConversationStreamListItem;
@@ -542,7 +544,6 @@ export interface NavigatorViewModel {
   pendingFeedbackEntryId?: string;
   pendingFeedbackRating?: FeedbackRating;
   pendingFeedbackHasComparison?: boolean;
-  currentRequestPlan: RequestPlanSnapshot;
   settings: NavigatorSettings;
   /** 学習プロファイル（globalState）。設定画面の「学習プロファイル」で編集する */
   learningProfile?: LearningProfile;

@@ -31,6 +31,7 @@
     "onCommand:aiPairNavigator.openView",
     "onCommand:aiPairNavigator.connectCopilot",
     "onCommand:aiPairNavigator.askForGuidance",
+    "onCommand:aiPairNavigator.restoreKnowledgeBackup",
     "onCommand:aiPairNavigator.askSelection",
     "onCommand:aiPairNavigator.compactContextLocal",
     "onCommand:aiPairNavigator.compactContextWithoutLocal",
@@ -68,6 +69,10 @@
       {
         "command": "aiPairNavigator.askForGuidance",
         "title": "NaviCom: Ask For Guidance"
+      },
+      {
+        "command": "aiPairNavigator.restoreKnowledgeBackup",
+        "title": "NaviCom: ナレッジDBをバックアップから復元"
       },
       {
         "command": "aiPairNavigator.askSelection",

@@ -18,13 +18,15 @@ export const RECOVERY_STALE_MS = 5_000;
  * sql.js の読込→変更→全体保存を、拡張ホストをまたいで直列化する。
  * Windowsは名前付きパイプ、Linuxは抽象UNIXソケットで排他する。
  * どちらもプロセス終了でOSが解放し、処理中は時間だけで奪わない。他OSはファイル方式を使う。
+ * signal は排他を待つ間だけ中断する（始めた読み書きは最後まで行う）。
  */
-export async function withDatabaseFileLock<T>(uri: vscode.Uri | undefined, task: () => Promise<T>): Promise<T> {
+export async function withDatabaseFileLock<T>(uri: vscode.Uri | undefined, task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted();
   const fsPath = localDatabasePath(uri);
   // ディスクを持たないストア（テスト等）や、ローカルのパスを持たない保存領域では排他せずに実行する
   // （起動を止めない。排他を導入する前と同じ動作）。
   if (!uri || !fsPath) return task();
-  if (process.platform !== "win32" && process.platform !== "linux") return withLeasedDatabaseFileLock(uri, task);
+  if (process.platform !== "win32" && process.platform !== "linux") return withLeasedDatabaseFileLock(uri, task, signal);
   // OSがプロセス終了時に解放するIPCエンドポイントを排他に使う。
   // GC・デバッガ停止・スリープで更新が止まっても、実行中の所有者から奪わない。
   const endpoint = await databaseLockEndpoint(fsPath);
@@ -41,6 +43,7 @@ export async function withDatabaseFileLock<T>(uri: vscode.Uri | undefined, task:
     }
     if (Date.now() >= deadline) throw new DatabaseLockBusyError();
     await new Promise(accept => setTimeout(accept, 25));
+    signal?.throwIfAborted();
   }
 }
 
@@ -98,7 +101,7 @@ async function readOrCreateLockKey(directory: string): Promise<string> {
 }
 
 /** Windows・Linux以外で使うファイル方式（更新時刻で生存を示し、終了・停止した所有者のロックを回収する）。テストでは全OSで直接呼ぶ。 */
-export async function withLeasedDatabaseFileLock<T>(uri: vscode.Uri | undefined, task: () => Promise<T>): Promise<T> {
+export async function withLeasedDatabaseFileLock<T>(uri: vscode.Uri | undefined, task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!uri) return task(); // ディスクを持たないストア（テスト等）
   const fsPath = localDatabasePath(uri);
   if (!fsPath) return task();
@@ -112,6 +115,7 @@ export async function withLeasedDatabaseFileLock<T>(uri: vscode.Uri | undefined,
       await recoverAbandonedLock(path);
       if (Date.now() >= deadline) throw new DatabaseLockBusyError();
       await new Promise(resolve => setTimeout(resolve, 25));
+      signal?.throwIfAborted();
       continue;
     }
     const owned = handle;

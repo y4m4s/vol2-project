@@ -93,6 +93,28 @@ test("引数なしの /compare は、習熟度の高い順（同点なら登録�
   assert.equal(selectComparisonLanguage(tie, "typescript"), "java");
 });
 
+test("/compare は言語IDと質問内の明示指定を自動選択より優先する", () => {
+  const known = profile({ knownLanguages: [{ languageId: "php", level: "advanced" }, { languageId: "python" }, { languageId: "c" }] });
+  for (const [prompt, expected] of [["c", "c"], ["C", "c"], ["Pythonと比べて教えて", "python"], ["Cと比べて教えて", "c"]]) {
+    const result = resolve({ profile: known, slashCommand: "compare", userPrompt: prompt });
+    assert.equal(result.action === "background" && result.background.compareLanguageId, expected);
+  }
+  for (const [prompt, expected] of [["php Pythonとの違いは？", "multiple_languages"], ["Rubyと比べて", "unregistered_language"],
+    ["TypeScriptと比べて", "same_as_target"]]) {
+    const result = resolve({ profile: known, slashCommand: "compare", userPrompt: prompt });
+    assert.equal(result.action === "notice" && result.reason, expected);
+  }
+});
+
+test("TSXではJSX要素を型引数とみなさず、型引数を伴う呼び出しは検出する", () => {
+  for (const [line, expected] of [["return <Button>OK</Button>;", false], ["const item = useState<Item>();", true]] as const) {
+    const evidence = { diagnostics: [], cursorLine: line };
+    assert.equal(suggestionStillApplies("typescriptreact", evidence, "generics", "型引数とは？"), expected);
+    const result = resolve({ profile: PHP_AND_PYTHON, slashCommand: "compare", activeLanguageId: "typescriptreact", evidence });
+    assert.equal(result.action === "background" && result.background.concept?.id === "generics", expected);
+  }
+});
+
 test("C21: /compare に未登録の言語を指定したら、差し替えずに登録を案内する", () => {
   const result = resolve({ slashCommand: "compare", userPrompt: "ruby" });
   assert.equal(result.action, "notice");
@@ -117,6 +139,17 @@ test("C24: /compare に引数を2つ以上指定したら、1つに絞るよう�
 test("学習中の言語への言及は、指定された言語の数に含めない", () => {
   const result = resolve({ userPrompt: "TypeScriptとPHPの違いを教えて" });
   assert.equal(result.action === "background" && result.background.compareLanguageId, "php");
+});
+
+test("/compare の比較文では、空白があっても学習中の言語を比較先に数えない", () => {
+  for (const prompt of ["TypeScript と Python の違いを教えて", "Python と TypeScript の違いを教えて",
+    "Python と比べてこの型を説明して"]) {
+    const result = resolve({ profile: PHP_AND_PYTHON, slashCommand: "compare", userPrompt: prompt });
+    assert.equal(result.action === "background" && result.background.compareLanguageId, "python");
+    assert.equal(result.action === "background" && result.userPrompt, prompt);
+  }
+  const same = resolve({ slashCommand: "compare", userPrompt: "TypeScript と比べて" });
+  assert.equal(same.action === "notice" && same.reason, "same_as_target");
 });
 
 test("学習中の言語と同じ言語は比較に使わない", () => {
@@ -144,7 +177,7 @@ test("言語名の検出は単語の一部や拡張子を拾わない", () => {
   assert.equal(matchLanguageToken("C++"), "cpp");
   assert.equal(matchLanguageToken("C#"), "csharp");
   assert.equal(matchLanguageToken("Go"), "go");
-  assert.equal(matchLanguageToken("go"), undefined);
+  assert.equal(matchLanguageToken("go"), "go");
   assert.equal(matchLanguageToken("javascript"), "javascript");
   assert.deepEqual(detectExplicitComparison("JavaScriptでいう", "typescript").languageIds, ["javascript"]);
   assert.deepEqual(detectExplicitComparison("index.ts と Node.js を開いた", "python").languageIds, []);
@@ -346,4 +379,34 @@ test("回答が比較言語に言及したかは、別の語の一部を数え�
   assert.equal(mentionsLanguage("Goでは error を戻り値で返します。", "go"), true);
   assert.equal(mentionsLanguage("phpでは ?? 演算子があります。", "php"), true);
   assert.equal(mentionsLanguage("app.py を開いてください。", "python"), false);
+});
+
+test("言語以外の名前に使われた「C」をC言語とみなさない", () => {
+  const withC = profile({ knownLanguages: [{ languageId: "php", level: "advanced" }, { languageId: "c" }] });
+  for (const known of [PHP_ONLY, withC]) {
+    for (const userPrompt of ["PHPでいうと、パターンCはどれに近い？", "PHPでいうと C:\\app\\index.php の処理は？",
+      "PHPでいう連想配列 Map<K, C> は？", "手順A・B・C を PHPと比べて", "手順A、B、C をPHPと比べて"]) {
+      const result = resolve({ profile: known, userPrompt });
+      assert.equal(result.action === "background" && result.background.compareLanguageId, "php", userPrompt);
+    }
+    for (const userPrompt of ["変数Cの違いを説明して", "案Cと比べてどちらがよい？", "変数 C の違いは？", "AとBとCの違いは？", "C案との違いは？"]) {
+      assert.equal(resolve({ profile: known, userPrompt }).action, "none", userPrompt);
+    }
+    const fixed = resolve({ profile: known, slashCommand: "compare", userPrompt: "php 案Cとの違いは" });
+    assert.equal(fixed.action === "background" && fixed.background.compareLanguageId, "php");
+    const auto = resolve({ profile: known, slashCommand: "compare", userPrompt: "クラスAとクラスCの違い" });
+    assert.equal(auto.action === "background" && auto.background.source, "auto");
+  }
+});
+
+test("C言語を指す単独の「C」は比較の指定として認識する", () => {
+  const withC = profile({ knownLanguages: [{ languageId: "php", level: "advanced" }, { languageId: "c" }] });
+  for (const userPrompt of ["Cでいうと何？", "これはCでいうと何？", "このポインタは C でいうと？", "ポインタをCと比べて",
+    "教えて。Cのような書き方は？", "TypeScriptとCの違いは？", "CとTypeScriptの違いは？", "TypeScript vs C", "C言語と比べて"]) {
+    const result = resolve({ profile: withC, userPrompt });
+    assert.equal(result.action === "background" && result.background.compareLanguageId, "c", userPrompt);
+  }
+  assert.equal(resolve({ profile: withC, userPrompt: "PHPとCの違いは？" }).action, "none");
+  // 未登録の C を指定した質問に、別の言語の背景を混ぜない。
+  assert.equal(resolve({ userPrompt: "Cと比べて教えて" }).action, "none");
 });

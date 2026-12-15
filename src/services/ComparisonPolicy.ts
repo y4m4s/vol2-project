@@ -163,6 +163,32 @@ export function findLanguageMentions(text: string): LanguageMention[] {
   return mentions.sort((a, b) => a.start - b.start);
 }
 
+// 単独の「C」は、案C・変数C・型パラメータ C など言語以外の名前でもよく使うため、別名には入れない。
+// 次の位置にあるときだけ C 言語とみなす。
+const BARE_C = new RegExp(`(?<![${WORD_BEFORE}])C(?![${WORD_AFTER}])`, "g");
+const LANGUAGE_JOINER = /^\s*(?:と|や|・|、|vs\.?)\s*$/i;
+
+/** 質問文の単独の「C」のうち、C 言語を指すと判断できるもの。 */
+function findBareCMentions(text: string, mentions: readonly LanguageMention[]): LanguageMention[] {
+  const found: LanguageMention[] = [];
+  for (const match of text.matchAll(BARE_C)) {
+    const start = match.index;
+    const end = start + 1;
+    // 「C案」「Cクラス」や「C:」で始まるパスのように、名詞やパスが直接続くものは言語名ではない。
+    if (/^[\p{Script=Han}\p{Script=Katakana}:]/u.test(text.slice(end))) continue;
+    const before = text.slice(0, start);
+    // 「案C」「変数 C」「AとBとC」を除く。文頭・句読点・助詞の後で、1文字の列挙の続きでないこと。
+    const standsAlone = /(?:^|[。、，,.!！?？「『（()をはがもで])\s*$/.test(before) &&
+      !/(?<![A-Za-z])[A-Z]\s*[、，,]\s*$/.test(before);
+    const follows = mentions.some((item) => item.end <= start && LANGUAGE_JOINER.test(text.slice(item.end, start)));
+    const precedes = mentions.some((item) => item.start >= end && LANGUAGE_JOINER.test(text.slice(end, item.start)));
+    if (follows || (standsAlone && (precedes || COMPARISON_PHRASE.test(text.slice(end))))) {
+      found.push({ languageId: "c", start, end });
+    }
+  }
+  return found;
+}
+
 /**
  * 回答が比較に使う言語へ言及したか（比較を実際に提示したかの判定）。
  * 別名に加えて表示名（「C」など）も数えるが、別の語の一部（JavaScript の Java、CSS の C、Google の Go）は数えない。
@@ -174,6 +200,8 @@ export function mentionsLanguage(text: string, languageId: LanguageFamilyId): bo
 
 /** トークン全体が1つの言語名・別名と一致すれば、その言語を返す（`/compare` の引数用）。 */
 export function matchLanguageToken(token: string): LanguageFamilyId | undefined {
+  const family = toLanguageFamily(token);
+  if (family) return family;
   const mention = findLanguageMentions(token).find((item) => item.start === 0 && item.end === token.length);
   return mention?.languageId;
 }
@@ -187,7 +215,8 @@ export function detectExplicitComparison(text: string, targetLanguageId?: Langua
   explicit: boolean;
   languageIds: LanguageFamilyId[];
 } {
-  const mentions = findLanguageMentions(text);
+  const named = findLanguageMentions(text);
+  const mentions = [...named, ...findBareCMentions(text, named)].sort((a, b) => a.start - b.start);
   const explicit = mentions.some((mention) =>
     COMPARISON_PHRASE.test(text.slice(mention.end)));
   const languageIds: LanguageFamilyId[] = [];
@@ -199,17 +228,26 @@ export function detectExplicitComparison(text: string, targetLanguageId?: Langua
   return { explicit, languageIds };
 }
 
-function parseCompareArguments(userPrompt: string | undefined): { languageIds: LanguageFamilyId[]; rest?: string } {
-  const tokens = userPrompt?.trim() ? userPrompt.trim().split(/\s+/) : [];
-  const languageIds: LanguageFamilyId[] = [];
-  let index = 0;
-  for (; index < tokens.length; index++) {
-    const languageId = matchLanguageToken(tokens[index]);
+function parseCompareArguments(userPrompt: string | undefined, target?: LanguageFamilyId): { languageIds: LanguageFamilyId[]; rest?: string } {
+  let rest = userPrompt?.trim() ?? "";
+  const languageIds = new Set<LanguageFamilyId>();
+  while (rest) {
+    const token = /^\S+/.exec(rest)![0];
+    const languageId = matchLanguageToken(token);
     if (!languageId) break;
-    if (!languageIds.includes(languageId)) languageIds.push(languageId);
+    const tail = rest.slice(token.length).trimStart();
+    // A spaced language name can also be the start of a comparison sentence.
+    if (/^(?:で|を|と|の|みたいな|に相当|風に|や|・|、|比較|vs\b)/i.test(tail) &&
+      detectExplicitComparison(rest, target).explicit) break;
+    languageIds.add(languageId);
+    rest = tail;
   }
-  const rest = tokens.slice(index).join(" ").trim();
-  return { languageIds, rest: rest || undefined };
+  const requested = detectExplicitComparison(rest, target);
+  if (requested.explicit) {
+    for (const id of requested.languageIds) languageIds.add(id);
+    if (!languageIds.size && target) languageIds.add(target);
+  }
+  return { languageIds: [...languageIds], rest: rest || undefined };
 }
 
 function levelRank(level?: ProficiencyLevel): number {
@@ -287,7 +325,9 @@ function isTypeScriptDiagnostic(diagnostic: DiagnosticEvidence): boolean {
  *   - 選択範囲・カーソル行のキーワード → その位置にあること自体を裏付けとする
  *   - 質問文の語 → カーソル付近のコードのキーワード、または同じ概念の診断
  */
-export function detectConcepts(target: LanguageFamilyId, evidence: ComparisonEvidence, question?: string): ConceptDetection {
+export function detectConcepts(activeLanguageId: string | undefined, evidence: ComparisonEvidence, question?: string): ConceptDetection {
+  const target = toLanguageFamily(activeLanguageId);
+  if (!target) return { confirmed: [], unconfirmed: false, trivialOnly: false };
   const concepts = LANGUAGE_CONCEPTS.filter((concept) => concept.enabled && concept.targets.includes(target));
   const confirmed: LanguageConcept[] = [];
   let unconfirmed = false;
@@ -297,6 +337,7 @@ export function detectConcepts(target: LanguageFamilyId, evidence: ComparisonEvi
   const windowCode = [evidence.selectionText, evidence.cursorWindow ?? evidence.cursorLine].filter(Boolean).join("\n");
 
   for (const concept of concepts) {
+    const codePattern = activeLanguageId === "typescriptreact" ? concept.tsxCodePattern ?? concept.codePattern : concept.codePattern;
     let candidate = false;
     let corroborated = false;
     for (const diagnostic of nonTrivial) {
@@ -307,13 +348,13 @@ export function detectConcepts(target: LanguageFamilyId, evidence: ComparisonEvi
         corroborated = true;
       }
     }
-    if (concept.codePattern && focusCode && concept.codePattern.test(focusCode)) {
+    if (codePattern && focusCode && codePattern.test(focusCode)) {
       candidate = true;
       corroborated = true;
     }
     if (question && concept.questionPattern?.test(question)) {
       candidate = true;
-      if (concept.codePattern?.test(windowCode)) corroborated = true;
+      if (codePattern?.test(windowCode)) corroborated = true;
     }
     if (corroborated) confirmed.push(concept);
     else if (candidate) unconfirmed = true;
@@ -333,7 +374,7 @@ export function assessComparison(request: Pick<ComparisonRequest, "profile" | "a
   if (!target || profile.knownLanguages.some((item) => item.languageId === target && item.level === "advanced")) {
     return { applicable: false, reason: "not_learning" };
   }
-  const detection = detectConcepts(target, request.evidence ?? EMPTY_COMPARISON_EVIDENCE, request.userPrompt);
+  const detection = detectConcepts(request.activeLanguageId, request.evidence ?? EMPTY_COMPARISON_EVIDENCE, request.userPrompt);
   if (!detection.confirmed.length) {
     return { applicable: false, reason: detection.unconfirmed ? "unconfirmed" : detection.trivialOnly ? "trivial" : "no_candidate" };
   }
@@ -361,8 +402,8 @@ export function assessComparison(request: Pick<ComparisonRequest, "profile" | "a
 }
 
 /** 明示要求で、言語が決まっているときに添える概念（裏付けのある最初の概念）。 */
-function explicitConcept(target: LanguageFamilyId | undefined, evidence: ComparisonEvidence | undefined, question?: string): LanguageConcept | undefined {
-  return target ? detectConcepts(target, evidence ?? EMPTY_COMPARISON_EVIDENCE, question).confirmed[0] : undefined;
+function explicitConcept(activeLanguageId: string | undefined, evidence: ComparisonEvidence | undefined, question?: string): LanguageConcept | undefined {
+  return activeLanguageId ? detectConcepts(activeLanguageId, evidence ?? EMPTY_COMPARISON_EVIDENCE, question).confirmed[0] : undefined;
 }
 
 const NOTICE_MESSAGES = {
@@ -402,15 +443,15 @@ export function resolveComparisonRequest(request: ComparisonRequest): Comparison
   if (slashCommand === "compare") {
     if (!profile.knownLanguages.length) return notice("no_profile");
     if (profile.comparisonMode === "off") return notice("disabled");
-    const args = parseCompareArguments(userPrompt);
+    const args = parseCompareArguments(userPrompt, targetLanguageId);
     if (args.languageIds.length > 1) return notice("multiple_languages");
-    const concept = explicitConcept(targetLanguageId, request.evidence, args.rest);
+    const concept = explicitConcept(request.activeLanguageId, request.evidence, args.rest);
     const specified = args.languageIds[0];
     if (specified) {
+      if (specified === targetLanguageId) return notice("same_as_target", languageLabel(specified));
       if (!profile.knownLanguages.some((item) => item.languageId === specified)) {
         return notice("unregistered_language", languageLabel(specified));
       }
-      if (specified === targetLanguageId) return notice("same_as_target", languageLabel(specified));
       return { action: "background", background: createBackground(profile, specified, targetLanguageId, "command", concept), userPrompt: args.rest };
     }
     const selected = (concept && selectCounterpartLanguage(profile, concept, targetLanguageId)) ?? selectComparisonLanguage(profile, targetLanguageId);
@@ -431,7 +472,7 @@ export function resolveComparisonRequest(request: ComparisonRequest): Comparison
       if (detected.languageIds.length !== 1 || !profile.knownLanguages.some((item) => item.languageId === languageId)) {
         return { action: "none", userPrompt };
       }
-      const concept = explicitConcept(targetLanguageId, request.evidence, userPrompt);
+      const concept = explicitConcept(request.activeLanguageId, request.evidence, userPrompt);
       return { action: "background", background: createBackground(profile, languageId, targetLanguageId, "question", concept), userPrompt };
     }
   }
@@ -464,8 +505,7 @@ export function suggestionStillApplies(
   conceptId: string,
   question?: string
 ): boolean {
-  const target = toLanguageFamily(activeLanguageId);
-  return target !== undefined && detectConcepts(target, evidence, question).confirmed.some((concept) => concept.id === conceptId);
+  return activeLanguageId !== undefined && detectConcepts(activeLanguageId, evidence, question).confirmed.some((concept) => concept.id === conceptId);
 }
 
 export type SuggestionClickCheck =

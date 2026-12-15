@@ -7,6 +7,7 @@ import type { AutoAdviceTriggerEvent } from "../src/services/AdviceScheduler";
 import type { GuidanceRequestResult } from "../src/services/AdviceService";
 import { RequestPlanner, type PreparedGuidanceRequest } from "../src/services/RequestPlanner";
 import type { GuidanceRequestInput } from "../src/services/AdviceService";
+import { buildGuidancePromptMessages } from "../src/services/PromptBuilder";
 import type { AiProviderId, AssistanceDepth, GuidanceContext, NavigatorSessionState, NavigatorSettings } from "../src/shared/types";
 import { classifyRoutingTask } from "../src/shared/adaptiveProviderRouting";
 import { ReferenceContextError, type ReferenceAction, type ReferenceExcerpt, type ContextSource } from "../src/shared/referenceContext";
@@ -47,9 +48,11 @@ const { ConversationMemoryCoordinator } = require("../src/application/coordinato
 const { LmStudioCoordinator } = require("../src/application/coordinators/LmStudioCoordinator") as typeof import("../src/application/coordinators/LmStudioCoordinator");
 const { ConnectionSettingsCoordinator } = require("../src/application/coordinators/ConnectionSettingsCoordinator") as typeof import("../src/application/coordinators/ConnectionSettingsCoordinator");
 const { LmStudioServerService } = require("../src/services/LmStudioServerService") as typeof import("../src/services/LmStudioServerService");
+const { AdditionalContextCoordinator } = require("../src/application/coordinators/AdditionalContextCoordinator") as typeof import("../src/application/coordinators/AdditionalContextCoordinator");
 loader._load = originalLoad;
 
 interface Options { kind: "always"; prepared: PreparedGuidanceRequest; assistanceDepth: AssistanceDepth }
+const readablePermissions = { refresh: async () => {}, isReferenceSourceRevoked: () => false };
 interface Driver {
   acceptLearningSuggestion(id: string): Promise<void>;
   cancelGuidanceRequest(): void;
@@ -97,8 +100,8 @@ test("reused knowledge carries its reference IDs into subsequent answer provenan
   t.after(h.dispose);
   let allowed = true;
   const knowledge = { id: "knowledge", referenceSourceIds: ["source"], title: "TypeScript", summary: "lesson", body: "lesson", status: "active", createdAt: "", updatedAt: "" };
-  Object.assign(h.driver, { knowledgeStore: { findReusable: (_context: unknown, _limit: number, filter: (item: typeof knowledge) => boolean) => [knowledge].filter(filter) },
-    referenceContext: { revision: 1, canReuseReferenceSources: () => allowed, protectHistory: (entries: unknown) => entries,
+  Object.assign(h.driver, { knowledgeStore: { ...readablePermissions, findReusable: (_context: unknown, _limit: number, filter: (item: typeof knowledge) => boolean) => [knowledge].filter(filter) },
+    referenceContext: { revision: 1, canReuseReferenceSources: () => allowed, hasRestrictedSource: () => false, protectHistory: (entries: unknown) => entries,
       resolve: async () => [], validate: async () => {} } });
   await h.driver.handleAutomaticGuidance();
   assert.equal(sent[0].knowledgeItems?.length, 1);
@@ -106,6 +109,48 @@ test("reused knowledge carries its reference IDs into subsequent answer provenan
   allowed = false;
   h.editCode("changed"); await h.driver.handleAutomaticGuidance();
   assert.deepEqual(sent[1].knowledgeItems, []);
+});
+
+test("knowledge from permitted references is reused in any conversation until the permission is revoked", async t => {
+  const sent: GuidanceRequestInput[] = [];
+  const h = await lifecycleHarness(async input => { sent.push(input); return { ok: true, text: "助言", focus: "review" }; });
+  t.after(h.dispose);
+  let revoked = false;
+  const permitted = { id: "permitted", referenceSourceIds: ["source"], referenceAccess: "permitted", title: "TypeScript", summary: "lesson", body: "lesson", status: "active", createdAt: "", updatedAt: "" };
+  const items = [permitted, { ...permitted, id: "private", localOnly: true, referenceAccess: "localOnly" }, { ...permitted, id: "legacy", referenceAccess: "unknown" }];
+  Object.assign(h.driver, { knowledgeStore: { ...readablePermissions, findReusable: (_context: unknown, _limit: number, filter: (item: typeof permitted) => boolean) => items.filter(filter) },
+    // 元の添付が付いていない会話
+    referenceContext: { revision: 1, canReuseReferenceSources: () => false, hasRestrictedSource: () => revoked, protectHistory: (entries: unknown) => entries,
+      resolve: async () => [], validate: async () => {} } });
+  const reused = () => sent.at(-1)!.knowledgeItems?.map(item => item.id);
+  const last = () => h.store.get(h.state.activeConversationStreamId!)?.entries.at(-1);
+  await h.driver.handleAutomaticGuidance();
+  assert.deepEqual(reused(), ["permitted"]);
+  assert.equal(last()?.transmissionClass, "cloudAllowed");
+  assert.deepEqual(last()?.requestPlan?.referenceSourceIds, ["source"]);
+  revoked = true; h.editCode("revoked"); await h.driver.handleAutomaticGuidance();
+  assert.deepEqual(reused(), []);
+});
+
+test("knowledge limited to this PC is reused only there, and keeps the answer local", async t => {
+  const sent: GuidanceRequestInput[] = [];
+  const h = await lifecycleHarness(async input => { sent.push(input); return { ok: true, text: "助言", focus: "review" }; });
+  t.after(h.dispose);
+  const items = [{ id: "private", localOnly: true, referenceSourceIds: ["source"], referenceAccess: "localOnly", title: "TypeScript", summary: "lesson", body: "lesson", status: "active", createdAt: "", updatedAt: "" }];
+  Object.assign(h.driver, { knowledgeStore: { ...readablePermissions, findReusable: (_context: unknown, _limit: number, filter: (item: typeof items[0]) => boolean) => items.filter(filter) },
+    referenceContext: { revision: 1, canReuseReferenceSources: () => false, hasRestrictedSource: () => false, protectHistory: (entries: unknown) => entries,
+      resolve: async () => [], validate: async () => {} } });
+  const connect = (endpoint: string) => Object.assign((h.driver as unknown as { connectionService: Record<string, unknown> }).connectionService,
+    { getProviderId: () => "ollama", getConnectedModel: () => ({ providerId: "ollama", modelId: "qwen", endpoint }) });
+  connect("http://192.168.0.10:11434");
+  await h.driver.handleAutomaticGuidance();
+  assert.deepEqual(sent[0].knowledgeItems, [], "a LAN server is not this PC");
+  connect("http://127.0.0.1:11434"); h.editCode("local");
+  await h.driver.handleAutomaticGuidance();
+  assert.equal(sent[1].knowledgeItems?.length, 1);
+  const entry = h.store.get(h.state.activeConversationStreamId!)?.entries.at(-1);
+  assert.equal(entry?.requestPlan?.referenceLocalOnly, true);
+  assert.equal(entry?.transmissionClass, "localOnly");
 });
 
 test("a reference picker holds the operation gate until its changes finish", async t => {
@@ -123,6 +168,140 @@ test("a reference picker holds the operation gate until its changes finish", asy
   release(); await editing;
   assert.equal(h.state.requestState, "idle");
   await h.driver.handleAutomaticGuidance(); assert.equal(requests, 1);
+});
+
+test("a failed shared revocation saves the conversation's restriction before releasing the picker", async t => {
+  const h = await lifecycleHarness(async () => ({ ok: true, text: "助言" }));
+  t.after(h.dispose);
+  const stream = await h.store.createStream();
+  const source: ContextSource = { id: "attachment", uri: "file:///docs", label: "docs", directory: true, kind: "document",
+    scope: "workspace", enabled: true, localOnly: false, languages: [], appliesTo: [], selectedPaths: [], skillMode: "reference" };
+  await h.store.saveContextSources(stream.id, [source]);
+  await h.driver.selectConversationStream(stream.id);
+  Object.assign(h.driver, { referenceContext: { conversationId: stream.id, sources: () => [source],
+    configure: async () => { source.localOnly = true; throw new Error("shared DB busy"); } } });
+  await assert.rejects(h.driver.manageReferenceContext({ type: "configureContextSource", id: source.id }), /shared DB busy/);
+  assert.equal(h.state.requestState, "idle");
+  assert.equal(h.store.getContextSources(stream.id)[0].localOnly, true);
+  await h.driver.selectConversationStream((await h.store.createStream()).id);
+  await h.driver.selectConversationStream(stream.id);
+  assert.equal(h.attachments()[0].localOnly, true);
+});
+
+test("when the conversation cannot be saved either, the revocation guidance is kept", async t => {
+  const h = await lifecycleHarness(async () => ({ ok: true, text: "助言" }));
+  t.after(h.dispose);
+  const { ReferenceContextError } = require("../src/shared/referenceContext") as typeof import("../src/shared/referenceContext");
+  const stream = await h.store.createStream();
+  await h.driver.selectConversationStream(stream.id);
+  let failure: Error | undefined = new ReferenceContextError("もう一度「ローカル限定」を選んでください。");
+  Object.assign(h.driver, { referenceContext: { conversationId: stream.id, sources: () => [], configure: async () => { if (failure) throw failure; } } });
+  h.store.saveContextSources = async () => { throw new Error("SQLITE_FULL"); };
+  const configure = () => h.driver.manageReferenceContext({ type: "configureContextSource", id: "source" });
+  await assert.rejects(configure(), (error: Error) => error instanceof ReferenceContextError &&
+    /もう一度「ローカル限定」/.test(error.message) && /この会話の設定も保存できなかった/.test(error.message));
+  assert.equal(h.state.requestState, "idle");
+  failure = new Error("permission store failed");
+  await assert.rejects(configure(), /permission store failed/);
+  failure = undefined;
+  await assert.rejects(configure(), /SQLITE_FULL/);
+});
+
+test("cancelling while shared data is locked stops waiting, sends nothing and releases the request gate", async t => {
+  let requests = 0;
+  const h = await lifecycleHarness(async () => { requests++; return { ok: true, text: "助言", focus: "review" }; });
+  t.after(h.dispose);
+  let blocked = true, entered!: () => void;
+  const waiting = new Promise<void>(resolve => { entered = resolve; });
+  const refresh = (signal?: AbortSignal) => blocked ? new Promise<void>((_, reject) => {
+    entered();
+    const timer = setTimeout(() => reject(new Error("the wait was not cancelled")), 3_000);
+    signal?.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason); });
+  }) : Promise.resolve();
+  Object.assign(h.driver, { knowledgeStore: { ...readablePermissions, refresh, findReusable: () => [] } });
+  const started = Date.now(), pending = h.driver.handleAutomaticGuidance();
+  await waiting;
+  h.driver.cancelGuidanceRequest(); await pending;
+  assert.ok(Date.now() - started < 1_000);
+  assert.equal(requests, 0); assert.equal(h.state.requestState, "idle");
+  assert.equal(h.state.conversationHistory.length, 0);
+  blocked = false;
+  await h.driver.handleAutomaticGuidance();
+  assert.equal(requests, 1);
+});
+
+test("one request waits for locked permissions once, and an unreadable record is not saved as a restriction", async t => {
+  const sent: GuidanceRequestInput[] = [];
+  const h = await lifecycleHarness(async input => { sent.push(input); return { ok: true, text: "助言", focus: "review" }; });
+  t.after(h.dispose);
+  let readable: boolean, revoked: boolean, sourceLocalOnly: boolean, refreshes: number;
+  const reset = (next: { readable: boolean; revoked?: boolean; sourceLocalOnly?: boolean }) => {
+    readable = next.readable; revoked = Boolean(next.revoked); sourceLocalOnly = Boolean(next.sourceLocalOnly); refreshes = 0;
+  };
+  const isRevoked = () => readable ? revoked : undefined;
+  const source = () => ({ id: "source", localOnly: sourceLocalOnly });
+  const protect = new AdditionalContextCoordinator({ list: () => [source()] } as never, () => {}, () => [], { isRevoked, set: async () => {} });
+  Object.assign(h.driver, {
+    feedbackStore: { refresh: async () => {}, getTendencySummary: () => undefined },
+    knowledgeStore: { get permissionsReadable() { return readable; }, isReferenceSourceRevoked: isRevoked, findReusable: () => [],
+      refresh: async () => { refreshes++; if (!readable) throw new Error("busy"); } },
+    referenceContext: { revision: 1, conversationId: undefined, sources: () => [source()], catalog: async (...args: unknown[]) => { await (args[5] as () => Promise<void>)(); return []; },
+      protectHistory: (entries: never, _sources: unknown, confirmedOnly: boolean) => protect.protectHistory(entries, [source() as never], confirmedOnly),
+      resolve: async () => [{ ...localOnlyReference(), sourceId: "source", localOnly: isRevoked() !== false || sourceLocalOnly }], validate: async () => {} }
+  });
+  const connection = (h.driver as unknown as { connectionService: Record<string, unknown> }).connectionService;
+  const connect = (model: object) => Object.assign(connection, { getProviderId: () => (model as { providerId: string }).providerId, getConnectedModel: () => model });
+  const last = () => h.store.get(h.state.activeConversationStreamId!)!.entries.at(-1)!;
+  const local = { providerId: "ollama", modelId: "qwen", endpoint: "http://127.0.0.1:11434" };
+  connect(local);
+
+  reset({ readable: false });
+  await h.driver.askForGuidanceWithCurrentContext("最初の質問");
+  assert.equal(sent.length, 1);
+  assert.equal(refreshes!, 1, "the failed wait is not repeated in the same request");
+  assert.deepEqual(last().requestPlan?.referenceSourceIds, ["source"]);
+  assert.equal(last().requestPlan?.referenceLocalOnly, false, "the source itself is permitted");
+  assert.equal(last().transmissionClass, "localOnly");
+  await h.driver.askForGuidanceWithCurrentContext("続きの質問");
+  assert.equal(sent.length, 2); assert.equal(refreshes!, 2);
+  assert.equal(last().requestPlan?.referenceLocalOnly, false, "an inherited unreadable permission is not saved either");
+
+  // 読めない間は、外部はもちろんLAN上のローカルLLMへも送らない
+  const lan = { ...local, endpoint: "http://192.168.0.10:11434" };
+  connect(lan);
+  await h.driver.askForGuidanceWithCurrentContext("LANへの質問");
+  assert.equal(sent.length, 2);
+  // 読めるようになれば、通常のローカル会話として続けられる。取り消しがあれば、残した出所IDで照合して止める
+  reset({ readable: true });
+  await h.driver.askForGuidanceWithCurrentContext("復旧後の質問");
+  assert.equal(sent.length, 3);
+  reset({ readable: true, revoked: true });
+  await h.driver.askForGuidanceWithCurrentContext("取り消し後の質問");
+  assert.equal(sent.length, 3);
+
+  // 添付自身のローカル限定と、確認できた取り消しは残す
+  connect(local);
+  await h.driver.askForGuidanceWithCurrentContext("取り消し後のローカルの質問");
+  assert.equal(last().requestPlan?.referenceLocalOnly, true);
+  await h.driver.selectConversationStream((await h.store.createStream()).id);
+  reset({ readable: false, sourceLocalOnly: true });
+  await h.driver.askForGuidanceWithCurrentContext("ローカル限定の質問");
+  assert.equal(last().requestPlan?.referenceLocalOnly, true);
+});
+
+test("revoking an attachment in another window during validation stops the outgoing answer request", async t => {
+  let sent = 0, sharedRevoked = false, cachedRevoked = false;
+  const h = await lifecycleHarness(async () => { sent++; return { ok: true, text: "助言" }; });
+  t.after(h.dispose);
+  Object.assign(h.driver, {
+    knowledgeStore: { refresh: async () => { cachedRevoked = sharedRevoked; }, isReferenceSourceRevoked: () => cachedRevoked, findReusable: () => [] },
+    referenceContext: { revision: 1, protectHistory: (entries: unknown) => entries,
+      resolve: async () => [{ ...localOnlyReference(), localOnly: false }],
+      validate: async () => { sharedRevoked = true; } }
+  });
+  await h.driver.handleAutomaticGuidance();
+  assert.equal(sent, 0);
+  assert.match(h.state.statusMessage?.text ?? "", /許可が変更/);
 });
 
 test("registered references enter real requests, persist provenance, and invalidate automatic fingerprints", async t => {
@@ -198,6 +377,35 @@ test("a verified local destination receives local-only references and keeps the 
   assert.equal(entry?.requestPlan?.referenceLocalOnly, true);
 });
 
+test("a local excerpt omitted by the input budget adds no persistent attachment restriction", async t => {
+  const prompts: string[] = [];
+  const h = await lifecycleHarness(async input => {
+    prompts.push(buildGuidancePromptMessages({
+      ...input, modelProfile: { delimiter: "xml", contextBudget: 200000, terse: false }
+    }).userPrompt);
+    return { ok: true, text: "助言", focus: "review" };
+  });
+  t.after(h.dispose);
+  const internals = h.driver as unknown as { connectionService: Record<string, unknown> };
+  Object.assign(internals.connectionService, { getProviderId: () => "ollama",
+    getConnectedModel: () => ({ providerId: "ollama", modelId: "test", endpoint: "http://127.0.0.1:11434" }) });
+  const omitted = { ...localOnlyReference(), text: "OMITTED_EXCERPT " + "example ".repeat(4000) };
+  const sent = { ...localOnlyReference(), id: "doc:2", sourceId: "included", localOnly: false };
+  const validated: string[] = [];
+  Object.assign(h.driver, { referenceContext: { revision: 1, protectHistory: (entries: unknown) => entries,
+    resolve: async () => [omitted, sent],
+    validate: async (excerpts: ReferenceExcerpt[]) => { validated.push(...excerpts.map(doc => doc.id)); } } });
+  await h.driver.handleAutomaticGuidance();
+  const saved = h.store.get(h.state.activeConversationStreamId!)?.entries.at(-1);
+  assert.equal(saved?.transmissionClass, "localOnly", "the reply still came from a local model");
+  assert.equal(saved?.requestPlan?.referenceLocalOnly, false);
+  assert.deepEqual(saved?.requestPlan?.referenceSourceIds, [sent.sourceId]);
+  assert.deepEqual(saved?.requestPlan?.referenceDocuments?.map(doc => [doc.id, doc.included]), [[omitted.id, false], [sent.id, true]]);
+  assert.deepEqual(validated, [sent.id]);
+  assert.equal(prompts.length, 1);
+  assert.doesNotMatch(prompts[0], /OMITTED_EXCERPT/);
+});
+
 test("automatic reference stops are announced once, while unexpected errors still propagate", async t => {
   let requests = 0;
   const h = await lifecycleHarness(async () => { requests++; return { ok: true, text: "助言", focus: "review" }; });
@@ -216,6 +424,40 @@ test("automatic reference stops are announced once, while unexpected errors stil
   h.editCode("const x = 3;");
   await assert.rejects(h.driver.handleAutomaticGuidance(), /UNEXPECTED_BUG/);
   assert.equal(h.state.requestState, "idle");
+});
+
+test("the same manual stop is numbered as a new notice each time, and unrelated updates keep the number", async t => {
+  let requests = 0;
+  const h = await lifecycleHarness(async () => { requests++; return { ok: true, text: "助言" }; });
+  t.after(h.dispose);
+  Object.assign(h.driver, { feedbackStore: { getTendencySummary: () => undefined }, referenceContext: { revision: 1, catalog: async () => [],
+    protectHistory: (entries: unknown) => entries, resolve: async () => { throw new ReferenceContextError("参照資料を送信できません。"); }, validate: async () => {} } });
+  await h.driver.askForGuidanceWithCurrentContext("質問", "");
+  const first = { ...h.state.statusMessage };
+  assert.match(first.text ?? "", /送信できません/);
+  h.driver.patchSession({ screen: "history" });
+  assert.equal(h.state.statusMessage?.revision, first.revision);
+  await h.driver.askForGuidanceWithCurrentContext("質問", "");
+  assert.equal(h.state.statusMessage?.text, first.text);
+  assert.notEqual(h.state.statusMessage?.revision, first.revision);
+  assert.equal(requests, 0);
+});
+
+test("each automatic result is a new notice, while a repeated automatic skip keeps its number", async t => {
+  const h = await lifecycleHarness(async () => ({ ok: true, outcome: "no_advice", text: "", focus: "none" }) as never);
+  t.after(h.dispose);
+  await h.driver.handleAutomaticGuidance();
+  const first = { ...h.state.statusMessage };
+  assert.match(first.text ?? "", /追加すべき内容はありませんでした/);
+  h.editCode("const x = 2;"); await h.driver.handleAutomaticGuidance();
+  assert.equal(h.state.statusMessage?.text, first.text);
+  assert.notEqual(h.state.statusMessage?.revision, first.revision, "each check reports its own result");
+  await h.driver.handleAutomaticGuidance();
+  const similar = { ...h.state.statusMessage };
+  assert.match(similar.text ?? "", /類似した文脈/);
+  assert.notEqual(similar.revision, first.revision, "a different reason is a new notice");
+  await h.driver.handleAutomaticGuidance();
+  assert.deepEqual(h.state.statusMessage, similar);
 });
 
 test("manual reference selection receives the current question and hand-entered context", async t => {
@@ -241,8 +483,14 @@ test("manual retrieval uses model-selected references and records catalog proven
     text: "MODEL_REQUESTED_REFERENCE", startLine: 1, endLine: 1, reason: "AIが参照を要求", localOnly: false, mode: "reference" };
   Object.assign(h.driver, { feedbackStore: { getTendencySummary: () => undefined },
     referenceContext: { revision: 1, protectHistory: (entries: unknown) => entries,
-      catalog: async () => [{ id: "guide", sourceId: "source", path: "docs/guide.md", title: "Guide", localOnly: false }],
-      resolve: async (_context: GuidanceContext, _question: string, _path: string, _fresh: boolean, search?: { documentIds: string[] }) => search?.documentIds.includes("guide") ? [selected] : [],
+      catalog: async (_context: GuidanceContext, _question: string, _local: boolean, _budget: number, activePath?: string) => {
+        assert.equal(activePath, h.context.activeFilePath);
+        return [{ id: "guide", sourceId: "source", path: "docs/guide.md", title: "Guide", localOnly: false }];
+      },
+      resolve: async (_context: GuidanceContext, _question: string, options: { activePath?: string; search?: { documentIds: string[] } }) => {
+        assert.equal(options.activePath, h.context.activeFilePath);
+        return options.search?.documentIds.includes("guide") ? [selected] : [];
+      },
       validate: async () => {} },
     adviceService: { requestGuidance: async (input: GuidanceRequestInput) => { sent.push(input); return { ok: true, text: "助言", usage: { inputTokens: 50, outputTokens: 20 },
       responseMetadata: { attemptCount: 1, providerRequestCount: 1 } }; },
@@ -404,7 +652,7 @@ async function lifecycleHarness(respond: (input: GuidanceRequestInput) => Promis
       automaticEditorSnapshot: () => `v${documentVersion}:cursor${cursorRevision}`,
       automaticDocumentSnapshot: () => `v${documentVersion}` },
     requestPlanner: new RequestPlanner(), requestPlanCoordinator: { externalize: (prepared: PreparedGuidanceRequest) => prepared },
-    knowledgeStore: { findReusable: () => [] }, adviceService: { requestGuidance: respond },
+    knowledgeStore: { ...readablePermissions, findReusable: () => [] }, adviceService: { requestGuidance: respond },
     rememberSelectionContext: (preview: unknown) => preview,
     getGuidanceAdditionalContext: (currentState: NavigatorSessionState) => currentState.screen === "main"
       ? currentState.pendingAdditionalContext ?? currentState.activeAdditionalContext
@@ -421,7 +669,7 @@ async function lifecycleHarness(respond: (input: GuidanceRequestInput) => Promis
     getContextSources: () => attachments,
     activateContextSources: sources => { attachments = [...sources]; }
   });
-  Object.assign(driver, { conversationCoordinator: coordinator });
+  Object.assign(driver, { conversationCoordinator: coordinator, conversationStore: store });
   const internals = driver as unknown as { connectionService: ConstructorParameters<typeof ProviderRoutingCoordinator>[0]; usageMeter: ConstructorParameters<typeof ProviderRoutingCoordinator>[1] };
   Object.assign(driver, {
     providerRoutingCoordinator: new ProviderRoutingCoordinator(internals.connectionService, internals.usageMeter),

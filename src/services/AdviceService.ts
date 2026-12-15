@@ -79,6 +79,7 @@ export interface GuidanceRequestInput {
   conversationMemory?: string;
   automaticObservation?: AutomaticGuidanceObservation;
   context: GuidanceContext;
+  includedReferenceIds?: ReadonlySet<string>;
   referencedFilePaths?: string[];
   kind: GuidanceKind;
   userPrompt?: string;
