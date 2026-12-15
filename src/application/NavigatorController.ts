@@ -18,7 +18,7 @@ import { AdviceScheduler, type AutoAdviceTriggerEvent } from "../services/Advice
 import type { AutomaticGuidanceObservation, AutomaticGuidanceFocus } from "../shared/types";
 import { ConversationStore } from "../services/ConversationStore";
 import { ConnectionService } from "../services/ConnectionService";
-import { KnowledgeStore, type KnowledgeRecord } from "../services/KnowledgeStore";
+import { KnowledgeStore, RESTORE_KNOWLEDGE_BACKUP_COMMAND, type KnowledgeRecord, type ReferenceAccess } from "../services/KnowledgeStore";
 import { FeedbackStore, type FeedbackTendencyScope } from "../services/FeedbackStore";
 import { RequestPlanner, PreparedGuidanceRequest } from "../services/RequestPlanner";
 import { SettingsService } from "../services/SettingsService";
@@ -78,7 +78,7 @@ import { DEFAULT_LEARNING_PROFILE, languageLabel, toLanguageFamily, type Languag
 import { findConcept } from "../shared/languageConcepts";
 import type { AdditionalContextCoordinator } from "./coordinators/AdditionalContextCoordinator";
 import { isVerifiedReferenceLocalModel, ReferenceContextError, splitReferencesForDestination, type ReferenceAction } from "../shared/referenceContext";
-import { REFERENCE_SEARCH_LIMITS } from "../services/ReferenceRetrieval";
+import { REFERENCE_SEARCH_LIMITS, type ReferenceSearchRequest } from "../services/ReferenceRetrieval";
 import {
   AdviceMode,
   AiProviderId,
@@ -145,10 +145,14 @@ interface StoredStuckSuggestion {
   comparison?: ComparisonSuggestionCandidate;
 }
 
+function hasReferenceProvenance(entries: readonly ConversationEntry[]): boolean {
+  return entries.some(entry => entry.requestPlan?.referenceSourceIds?.length || entry.requestPlan?.referenceDocuments?.length);
+}
+
 function struggleObservation(topic: StuckTopicSnapshot): NonNullable<AutomaticGuidanceObservation["struggle"]> {
   return {
     level: "likely",
-    signals: topic.groups.map(group => ({ A: "persistent_error", B: "recurring_error", C: "edit_churn", D: "repeated_question", E: "idle_with_error" })[group]),
+    signals: topic.groups.map(group => ({ A: "persistent_error", B: "recurring_error", C: "edit_churn", D: "repeated_question", E: "idle_with_error", F: "prolonged_error" })[group]),
     topic: { kind: topic.kind, lineStart: (topic.lineStart ?? 0) + 1, lineEnd: (topic.lineEnd ?? topic.lineStart ?? 0) + 1, code: topic.code },
     durationSec: Math.round(topic.durationMs / 1000)
   };
@@ -165,8 +169,12 @@ export class NavigatorController implements vscode.Disposable {
   private readonly conversationCoordinator: ConversationCoordinator;
   private readonly navigationCoordinator: NavigationCoordinator;
   private unavailableSharedStores?: Set<string>;
+  /** 進行中の相談で、共有データの排他を待つのをやめるため */
+  private sharedRefreshAbort?: AbortController;
   /** 旧ナレッジの出典の補完が終わっていない（起動時に失敗した） */
   private knowledgeBackfillPending = false;
+  /** バックアップ表示中の復元の案内を出したか。復元するか正本を読めるまで繰り返さない。 */
+  private knowledgeRestoreOffered = false;
   private readonly feedbackCoordinator: FeedbackCoordinator;
   private readonly knowledgeCoordinator: KnowledgeCoordinator;
   private readonly requestPlanCoordinator: RequestPlanCoordinator;
@@ -194,7 +202,7 @@ export class NavigatorController implements vscode.Disposable {
   /** 比較を提示した時刻（`${学習中の言語}:${概念}:${言語}`）。同じ比較を30分は繰り返さない（セッション内のみ） */
   private readonly comparisonShownAt = new Map<string, number>();
   private learningSuggestion?: StoredLearningSuggestion;
-  /** つまずき検知（Phase 3a・シャドーモード）。記録だけで、表示や介入はしない */
+  /** つまずき検知（Phase 3a）。判定と記録だけを行い、表示や介入は LearningSupportCoordinator が行う */
   private readonly stuckDetection?: StuckDetectionCoordinator;
   private readonly learningSupport?: LearningSupportCoordinator;
   private readonly learningResolutionIds = new Map<string, { id: string; at: number }>();
@@ -202,6 +210,7 @@ export class NavigatorController implements vscode.Disposable {
   private stuckSuggestion?: StoredStuckSuggestion;
   /** Last stop reason shown for automatic guidance; repeated triggers do not re-announce it. */
   private lastAutomaticStopNotice?: string;
+  private lastGuidanceNotice?: { revision: number; text: string };
 
   public readonly onDidChangeState = this.didChangeStateEmitter.event;
 
@@ -257,32 +266,11 @@ export class NavigatorController implements vscode.Disposable {
       this.connectionService, conversationStore, this.usageMeter, this.diagnostic
     );
     this.requestPlanCoordinator = new RequestPlanCoordinator(
-      this.contextCollector,
-      this.requestPlanner,
       this.settingsService,
       {
-        getState: () => this.sessionStore.getState(),
         patchSession: (partial) => this.patchSession(partial),
-        rememberSelectionContext: (preview) => this.rememberSelectionContext(preview),
-        collectGuidanceContextForDepth: (settings, assistanceDepth, baseContext) =>
-          this.collectGuidanceContextForDepth(settings, assistanceDepth, baseContext),
-        getVisibleAdditionalContext: (state) => this.getVisibleAdditionalContext(state),
         getModelProfile: () => deriveModelProfile(this.connectionService.getConnectedModel()?.profileSource),
         getProviderId: () => this.connectionService.getProviderId(),
-        getAutomaticObservation: () => {
-          const event = this.adviceScheduler.getTriggerSnapshot();
-          const observation = this.contextCollector.collectAutomaticObservation(event);
-          const key = event.signals.find(signal => signal.reason === "stuck_reevaluation")?.topicKey;
-          const topic = key ? this.currentLearningTopic(key) : undefined;
-          if (observation && topic) observation.struggle = struggleObservation(topic);
-          return observation;
-        },
-        resolveReferenceContext: async (context, question) => {
-          if (!this.referenceContext) return context;
-          const resolved = await this.referenceContext.resolve(context, question, context.activeFilePath);
-          const { sent, withheld } = splitReferencesForDestination(resolved, this.isConnectedModelVerifiedLocal());
-          return { ...context, referenceDocuments: sent, withheldReferenceDocuments: withheld, referenceRevision: this.referenceContext.revision };
-        },
         getPromptExtras: (context, plan, userPrompt) => ({
           conversationMemory: plan.kind === "always" || this.sessionStore.getState().screen === "main" ? undefined : this.conversationMemoryCoordinator.preview(
             this.settingsService.getSettings(), this.protectReferenceHistory(this.sessionStore.getState().conversationHistory), this.sessionStore.getState().activeConversationStreamId),
@@ -368,10 +356,13 @@ export class NavigatorController implements vscode.Disposable {
       this.connectionService,
       this.adviceService,
       {
-        getState: () => { const state = this.sessionStore.getState(); return { ...state, conversationHistory: this.protectReferenceHistory(state.conversationHistory) }; },
+        getState: () => this.sessionStore.getState(),
+        prepareHistory: (entries, streamId) => this.prepareReferenceHistory(entries, streamId),
+        getConfirmedHistory: (entries, streamId) => this.protectReferenceHistory(entries, streamId, true),
         patchSession: (partial) => this.patchSession(partial),
         getCurrentModelLabel: () => this.connectionSettingsCoordinator.getCurrentModelLabel(),
-        getGuidanceContext: (entryId) => this.conversationCoordinator.getGuidanceContext(entryId)
+        getGuidanceContext: (entryId) => this.conversationCoordinator.getGuidanceContext(entryId),
+        getReferenceRestriction: record => this.getKnowledgeRestriction(record)
       }
     );
 
@@ -400,6 +391,7 @@ export class NavigatorController implements vscode.Disposable {
   public async initialize(): Promise<void> {
     await this.conversationStore.initialize();
     await this.knowledgeStore.initialize();
+    this.offerKnowledgeBackupRestore();
     await this.feedbackStore.initialize();
     await this.providerEvaluationStore.initialize();
     await this.conversationCoordinator.restore();
@@ -410,7 +402,8 @@ export class NavigatorController implements vscode.Disposable {
       await this.knowledgeStore.backfillReferenceSources(adviceId => {
         const stream = this.conversationStore.findStreamByEntryId(adviceId);
         const entry = stream ? this.conversationStore.get(stream.id)?.entries.find(entry => entry.id === adviceId) : undefined;
-        return entry?.requestPlan?.referenceSourceIds ?? entry?.requestPlan?.referenceDocuments?.map(doc => doc.sourceId) ?? [];
+        return { ids: entry?.requestPlan?.referenceSourceIds ?? entry?.requestPlan?.referenceDocuments?.map(doc => doc.sourceId) ?? [],
+          access: stream ? this.resolveStreamReferenceAccess(stream.id) : "unknown" };
       }).then(() => { this.knowledgeBackfillPending = false; },
         error => this.writeDiagnostic({ event: "knowledge_backfill_failed", errorName: error instanceof Error ? error.name : "unknown" }));
     }
@@ -437,14 +430,12 @@ export class NavigatorController implements vscode.Disposable {
       vscode.workspace.onDidOpenTextDocument((document) => {
         this.contextCollector.primeDocument(document);
         this.stuckDetection?.noteDiagnostics([document.uri]);
-        this.invalidateRequestPlan();
       }),
       vscode.workspace.onDidCloseTextDocument((document) => {
         this.stuckDetection?.releaseDocument(document.uri);
         this.automaticFocusByFile.delete(document.uri.fsPath);
         this.automaticOverviewByFile.delete(document.uri.fsPath);
         this.contextCollector.releaseDocument(document.uri);
-        this.invalidateRequestPlan();
       }),
       vscode.window.onDidChangeTextEditorSelection((event) => {
         this.stuckDetection?.noteSelection(event.textEditor.document);
@@ -465,16 +456,11 @@ export class NavigatorController implements vscode.Disposable {
           if (!this.adviceScheduler.getTriggerSnapshot().signals.length) this.contextCollector.resetAutomaticDiagnosticsBaseline();
           this.refreshContextPreview();
           this.adviceScheduler.handleActivity("text_edit");
-        } else {
-          this.invalidateRequestPlan();
         }
       }),
       vscode.languages.onDidChangeDiagnostics((event) => {
         this.stuckDetection?.noteDiagnostics(event.uris);
-        if (!this.hasActiveDocumentDiagnosticChange(event.uris)) {
-          this.invalidateRequestPlan();
-          return;
-        }
+        if (!this.hasActiveDocumentDiagnosticChange(event.uris)) return;
         this.refreshContextPreview();
         // 同じ内容の再発行では助言を動かさない。ユーザーが何も触らなくても起きるため。
         const activeUri = vscode.window.activeTextEditor?.document.uri;
@@ -482,12 +468,7 @@ export class NavigatorController implements vscode.Disposable {
           this.adviceScheduler.handleActivity("diagnostics_change");
         }
       }),
-      vscode.workspace.onDidCreateFiles(() => this.invalidateRequestPlan()),
-      vscode.workspace.onDidDeleteFiles(() => this.invalidateRequestPlan()),
-      vscode.workspace.onDidRenameFiles(() => {
-        this.stuckDetection?.noteBulkChange();
-        this.invalidateRequestPlan();
-      }),
+      vscode.workspace.onDidRenameFiles(() => this.stuckDetection?.noteBulkChange()),
       vscode.lm.onDidChangeChatModels(() => {
         void this.connectionSettingsCoordinator.refreshCopilotModelOptions();
       })
@@ -510,7 +491,6 @@ export class NavigatorController implements vscode.Disposable {
   public getViewModel(): NavigatorViewModel {
     const state = this.sessionStore.getState();
     const settings = this.settingsService.getSettings();
-    const currentRequestPlan = this.requestPlanCoordinator.getCurrentPlan(state);
     const testedProviderModels = this.connectionService.getTestedModels?.(settings) ?? [];
 
     return {
@@ -564,7 +544,6 @@ export class NavigatorController implements vscode.Disposable {
       pendingFeedbackRating: state.pendingFeedbackRating,
       pendingFeedbackHasComparison: Boolean(state.pendingFeedbackEntryId &&
         this.feedbackStore.learningHistory?.hasComparisonAnswer?.(state.pendingFeedbackEntryId)),
-      currentRequestPlan,
       settings,
       learningProfile: this.getLearningProfile(),
       learningHistory: this.feedbackStore.learningHistory
@@ -675,10 +654,18 @@ export class NavigatorController implements vscode.Disposable {
       requestState: "compacting_memory",
       statusMessage: { kind: "info", text: `${targetLabel}でコンテキスト圧縮を開始します。` }
     });
+    const refreshAbort = new AbortController();
+    const cancelListener = cancellation?.onCancellationRequested(() => refreshAbort.abort());
     try {
+      const history = await this.prepareReferenceHistory(state.conversationHistory, state.activeConversationStreamId, refreshAbort.signal);
+      if (cancellation?.isCancellationRequested) {
+        const reason = "コンテキスト圧縮を中止しました。";
+        this.patchSession({ statusMessage: { kind: "info", text: reason } });
+        return { status: "skipped", reason };
+      }
       const result = await this.conversationMemoryCoordinator.compactNow(
         this.settingsService.getSettings(),
-        this.protectReferenceHistory(state.conversationHistory),
+        history,
         state.activeConversationStreamId,
         target,
         cancellation
@@ -687,14 +674,11 @@ export class NavigatorController implements vscode.Disposable {
       this.patchSession({ statusMessage: { kind, text: result.reason } });
       return result;
     } finally {
+      cancelListener?.dispose();
       if (this.sessionStore.getState().requestState === "compacting_memory") {
         this.patchSession({ requestState: "idle" });
       }
     }
-  }
-
-  public async refreshCurrentRequestPlan(userPrompt?: string, additionalContext?: string): Promise<void> {
-    await this.requestPlanCoordinator.refresh(userPrompt, additionalContext);
   }
 
   public async openReferencedFile(displayPath: string, line?: number): Promise<void> {
@@ -845,7 +829,6 @@ export class NavigatorController implements vscode.Disposable {
     if (this.sessionStore.getState().requestState !== "idle") return;
     await this.feedbackStore.learningHistory?.clear();
     this.learningResolutionIds.clear();
-    this.invalidateRequestPlan();
     this.patchSession({ statusMessage: { kind: "info", text: "学習支援の履歴を削除しました。" } });
   }
 
@@ -858,8 +841,6 @@ export class NavigatorController implements vscode.Disposable {
     await this.learningProfileService.saveProfile(profile);
     this.stuckDetection?.refresh();
     this.learningSupport?.invalidateSuggestion();
-    // 送信予定の「学習プロファイル」の表示は、保存したプロファイルで作り直す。
-    this.invalidateRequestPlan();
     this.patchSession({ statusMessage: { kind: "info", text: "学習プロファイルを保存しました。" } });
   }
 
@@ -1089,7 +1070,6 @@ export class NavigatorController implements vscode.Disposable {
       if (scope === "concept" && stuck.comparison && this.learningProfileService) {
         const target = toLanguageFamily(vscode.window.activeTextEditor?.document.languageId);
         await this.learningProfileService.dismissConcept(dismissedConceptKey(target, stuck.comparison.conceptId));
-        this.invalidateRequestPlan();
       }
       this.learningSupport?.dismiss(stuck.topicKey);
       return;
@@ -1100,7 +1080,6 @@ export class NavigatorController implements vscode.Disposable {
     this.learningSuggestion = undefined;
     if (scope === "concept" && this.learningProfileService) {
       await this.learningProfileService.dismissConcept(dismissedConceptKey(suggestion.targetLanguageId, suggestion.conceptId));
-      this.invalidateRequestPlan();
       this.patchSession({ statusMessage: { kind: "info", text: "この内容の比較は今後提案しません。設定の「学習プロファイル」から戻せます。" } });
       return;
     }
@@ -1116,6 +1095,7 @@ export class NavigatorController implements vscode.Disposable {
     }
 
     activeRequest?.tokenSource.cancel();
+    this.sharedRefreshAbort?.abort();
     this.activeGuidanceRequest = undefined;
     this.patchGuidanceSession({
       requestState: "idle",
@@ -1307,7 +1287,6 @@ export class NavigatorController implements vscode.Disposable {
     if (revision !== this.lastReferenceRevision) {
       this.lastReferenceRevision = revision;
       this.lastAutomaticStopNotice = undefined;
-      this.requestPlanCoordinator.invalidate();
     }
     this.didChangeStateEmitter.fire();
   }
@@ -1322,17 +1301,15 @@ export class NavigatorController implements vscode.Disposable {
         case "addContextSource": await this.referenceContext.add(action.kind, action.directory, action.scope); break;
         case "removeContextSource": await this.referenceContext.remove(action.id); break;
         case "setContextSourceEnabled": await this.referenceContext.setEnabled(action.id, action.enabled); break;
-        case "configureContextSource": await this.referenceContext.configure(action.id); break;
+        case "configureContextSource":
+          await this.configureContextSource(action.id);
+          return;
         case "selectContextDocuments": await this.referenceContext.selectDocuments(action.id); break;
         case "openContextDocument": await this.referenceContext.openDocument(action.id); break;
         case "refreshContextSources": this.referenceContext.invalidate(); await this.referenceContext.refresh(); break;
         case "importContextSources": await this.referenceContext.importLegacy(); break;
       }
-      const current = this.sessionStore.getState();
-      if (current.activeConversationStreamId && this.referenceContext.conversationId === current.activeConversationStreamId) {
-        await this.conversationStore.saveContextSources(current.activeConversationStreamId, this.referenceContext.sources());
-        this.patchSession({ conversationStreams: this.conversationStore.list() });
-      }
+      await this.persistActiveContextSources();
     } finally {
       release();
       if (this.sessionStore.getState().requestState === "managing_context") this.patchSession({ requestState: "idle" });
@@ -1341,6 +1318,29 @@ export class NavigatorController implements vscode.Disposable {
 
   public searchKnowledge(query: string): void {
     this.knowledgeCoordinator.search(query);
+  }
+
+  /** A failed shared revocation can still have restricted the conversation locally. */
+  private async configureContextSource(id: string): Promise<void> {
+    let failure: unknown;
+    try { await this.referenceContext!.configure(id); }
+    catch (error) { failure = error; }
+    try { await this.persistActiveContextSources(); }
+    catch (error) {
+      if (!failure) throw error;
+      if (failure instanceof ReferenceContextError) {
+        throw new ReferenceContextError(`${failure.message} この会話の設定も保存できなかったため、再読み込みすると元の設定に戻ることがあります。`, { cause: failure });
+      }
+    }
+    if (failure) throw failure;
+  }
+
+  private async persistActiveContextSources(): Promise<void> {
+    const streamId = this.sessionStore.getState().activeConversationStreamId;
+    if (streamId && this.referenceContext?.conversationId === streamId) {
+      await this.conversationStore.saveContextSources(streamId, this.referenceContext.sources());
+      this.patchSession({ conversationStreams: this.conversationStore.list() });
+    }
   }
 
   public selectKnowledge(id: string): void {
@@ -1458,7 +1458,7 @@ export class NavigatorController implements vscode.Disposable {
           automaticObservation
         ));
 
-        prepared = await this.attachReferenceContext(prepared, "", preview.activeFilePath);
+        prepared = await this.attachReferenceContext(prepared, "");
         if (this.contextCollector.automaticEditorSnapshot() !== automaticEditorSnapshot) {
           preparationStale = true;
           this.requeueStaleAutomaticTrigger(event, automaticDocumentSnapshot);
@@ -1483,7 +1483,7 @@ export class NavigatorController implements vscode.Disposable {
               kind: "info",
               text: "類似した文脈のため、自動アドバイスを今回は控えました。"
             }
-          });
+          }, true);
           return undefined;
         }
 
@@ -1547,7 +1547,7 @@ export class NavigatorController implements vscode.Disposable {
         kind: "warning",
         text: "NaviCom内の本日の概算トークン数が上限に達したため、自動助言を一時停止しました。設定から上限を変更できます。"
       }
-    });
+    }, true);
   }
 
   private async buildCurrentContextGuidanceOptions(
@@ -1691,12 +1691,15 @@ export class NavigatorController implements vscode.Disposable {
     }
 
     this.patchGuidanceSession({ requestState: "preparing_guidance", guidanceCompleted: false, guidanceCompletedStreamId: undefined });
+    const { signal } = this.sharedRefreshAbort = new AbortController();
 
     try {
       // 更新失敗でも相談は続けるが、削除・許可変更を確認できない補助データは送らない。
-      const refreshed = await Promise.allSettled([this.feedbackStore?.refresh?.(), this.knowledgeStore?.refresh?.(), this.providerEvaluationStore?.refresh?.()]);
+      const refreshed = await Promise.allSettled([this.feedbackStore?.refresh?.(signal), this.knowledgeStore?.refresh?.(signal), this.providerEvaluationStore?.refresh?.(signal)]);
+      if (signal.aborted) return { ok: false };
       this.unavailableSharedStores = new Set(["feedback", "knowledge", "routing"].filter((_, index) => refreshed[index].status === "rejected"));
       if (this.unavailableSharedStores.size) this.writeDiagnostic({ event: "shared_storage_refresh_failed" });
+      this.offerKnowledgeBackupRestore();
       const options = typeof optionsOrFactory === "function"
         ? await optionsOrFactory()
         : optionsOrFactory;
@@ -1742,6 +1745,7 @@ export class NavigatorController implements vscode.Disposable {
         activeRequest.tokenSource.dispose();
         this.activeGuidanceRequest = undefined;
       }
+      this.sharedRefreshAbort = undefined;
       const requestState = this.sessionStore.getState().requestState;
       // 自動助言の間隔は「前の助言が終わってから」で数える。idle へ戻すと待機中の
       // 自動助言が同期的に発火しうるので、起点の更新はその前に済ませる。
@@ -1816,7 +1820,7 @@ export class NavigatorController implements vscode.Disposable {
         options.slashCommandScope
       ), options.userPrompt);
     if (prepared.context.referenceRevision !== this.referenceContext?.revision) {
-      prepared = await this.attachReferenceContext(prepared, options.userPrompt ?? "", preview.activeFilePath);
+      prepared = await this.attachReferenceContext(prepared, options.userPrompt ?? "");
     }
     if (this.sessionStore.getState().requestState !== preparationState) return { ok: false };
     this.clearSelectionAfterContextCapture(options.kind, prepared.context);
@@ -1825,10 +1829,14 @@ export class NavigatorController implements vscode.Disposable {
         ? this.clearSelectionPreview(preview)
         : preview;
 
-    const history = this.protectReferenceHistory(this.sessionStore.getState().conversationHistory);
+    const unprotectedHistory = this.sessionStore.getState().conversationHistory;
+    const history = this.protectReferenceHistory(unprotectedHistory);
     // Only the conversation's own provenance constrains routing. Local-only excerpts for this turn
     // are withheld after routing when the destination is not a verified local model.
     const historyLocalOnly = history.some(entry => entry.requestPlan?.referenceLocalOnly);
+    // 会話に残す区分。取り消しの記録を読めないだけの制限は、今回の送信だけに適用して残さない
+    // （出所IDは残すので、読めるようになれば送信のたびに取り消しを照合できる）。
+    let recordedLocalOnly = this.protectReferenceHistory(unprotectedHistory, undefined, true).some(entry => entry.requestPlan?.referenceLocalOnly);
     const requestId = this.nextGuidanceRequestId++;
     const tokenSource = new vscode.CancellationTokenSource();
     this.activeGuidanceRequest = { id: requestId, tokenSource };
@@ -1862,7 +1870,7 @@ export class NavigatorController implements vscode.Disposable {
     if (routedProviderId !== settings.providerId && prepared.context.activeFileExcerpt && !prepared.context.selectedText) {
       if (!editorSnapshotBeforeRoute || editorSnapshotBeforeRoute !== this.contextCollector.automaticEditorSnapshot()) {
         if (options.kind === "always") this.requeueStaleAutomaticTrigger(options.automaticTriggerEvent, options.automaticDocumentSnapshot);
-        this.patchGuidanceSession({ statusMessage: { kind: "warning", text: "接続先の切り替え中に編集対象が変わったため、送信を中止しました。" } });
+        this.patchGuidanceSession({ statusMessage: { kind: "warning", text: "接続先の切り替え中に編集対象が変わったため、送信を中止しました。" } }, options.kind === "always");
         return { ok: false };
       }
       const routedContext = this.contextCollector.collectGuidanceContext(routedProviderId);
@@ -1871,12 +1879,12 @@ export class NavigatorController implements vscode.Disposable {
         context: { ...prepared.context, activeFilePath: routedContext.activeFilePath, activeFileExcerpt: routedContext.activeFileExcerpt }
       }, options.userPrompt);
       if (refreshed.context.activeFilePath !== prepared.context.activeFilePath) {
-        this.patchGuidanceSession({ statusMessage: { kind: "warning", text: "編集対象が変わったため、送信を中止しました。" } });
+        this.patchGuidanceSession({ statusMessage: { kind: "warning", text: "編集対象が変わったため、送信を中止しました。" } }, options.kind === "always");
         return { ok: false };
       }
       prepared = refreshed;
     }
-    prepared = await this.applyReferenceDestination(prepared, options.userPrompt ?? "", preview.activeFilePath);
+    prepared = await this.applyReferenceDestination(prepared, options.userPrompt ?? "");
     // A bounded, provider-independent planning turn lets the model choose search terms.
     // Automatic guidance stays on the local search path and creates no extra model request.
     let catalogLocalOnly = false;
@@ -1885,22 +1893,20 @@ export class NavigatorController implements vscode.Disposable {
     if (options.kind !== "always" && this.referenceContext && !tokenSource.token.isCancellationRequested) {
       const model = this.connectionService.getConnectedModel();
       const catalog = await this.referenceContext.catalog(prepared.context, options.userPrompt ?? "",
-        isVerifiedReferenceLocalModel(model), Math.min(REFERENCE_SEARCH_LIMITS.catalogChars, Math.floor(deriveModelProfile(model?.profileSource).contextBudget * 0.75)));
+        isVerifiedReferenceLocalModel(model), Math.min(REFERENCE_SEARCH_LIMITS.catalogChars, Math.floor(deriveModelProfile(model?.profileSource).contextBudget * 0.75)),
+        prepared.referenceActiveFilePath, () => this.refreshRequestPermissions());
       if (tokenSource.token.isCancellationRequested) return { ok: false };
       if (!vscode.workspace.isTrusted) throw new ReferenceContextError("ワークスペースの信頼が変更されたため、資料の送信を中止しました。");
       if (catalog.length) {
         catalogLocalOnly = catalog.some(item => item.localOnly);
+        recordedLocalOnly ||= catalog.some(item => item.localOnly && !this.isRestrictedOnlyByUnreadablePermission(item.sourceId));
         catalogSourceIds.push(...catalog.flatMap(item => item.sourceId ? [item.sourceId] : []));
         retrieval = await this.adviceService.planReferenceSearch(options.userPrompt ?? prepared.context.selectedText ?? "現在のコードについて相談",
           prepared.context.additionalContext, catalog, tokenSource.token, prepared.context);
         const search = retrieval?.search;
         if (tokenSource.token.isCancellationRequested) return { ok: false };
         if (search && (search.queries.length || search.documentIds.length)) {
-          const resolved = await this.referenceContext.resolve(prepared.context, options.userPrompt ?? "", preview.activeFilePath, true, search);
-          const { sent, withheld } = splitReferencesForDestination(resolved, isVerifiedReferenceLocalModel(this.connectionService.getConnectedModel()));
-          prepared = this.requestPlanCoordinator.externalize({ ...prepared,
-            context: { ...prepared.context, referenceDocuments: sent, withheldReferenceDocuments: withheld, referenceRevision: this.referenceContext.revision }
-          }, options.userPrompt);
+          prepared = await this.attachReferenceContext(prepared, options.userPrompt ?? "", search);
         }
       }
     }
@@ -1912,50 +1918,81 @@ export class NavigatorController implements vscode.Disposable {
       tokenSource.dispose();
       return { ok: false };
     }
-    const referenceLocalOnly = historyLocalOnly || catalogLocalOnly || Boolean(prepared.context.referenceDocuments?.some(doc => doc.localOnly));
-    prepared.requestPlan.referenceLocalOnly = referenceLocalOnly;
-    prepared.requestPlan.referenceSourceIds = [...new Set([
-      ...history.flatMap(entry => entry.requestPlan?.referenceSourceIds ?? entry.requestPlan?.referenceDocuments?.map(doc => doc.sourceId) ?? []),
-      ...(prepared.context.referenceDocuments ?? []).map(doc => doc.sourceId),
+    let referenceLocalOnly = historyLocalOnly || catalogLocalOnly;
+    const inheritedSourceIds = [
+      ...history.filter(entry => entry.transmissionClass !== "excluded")
+        .flatMap(entry => entry.requestPlan?.referenceSourceIds ?? entry.requestPlan?.referenceDocuments?.map(doc => doc.sourceId) ?? []),
       ...catalogSourceIds
-    ])];
+    ];
     let conversationMemory: string;
     try {
       // Automatic observations concern the current code and explicit current task.
       // Old answers and summaries can retain requirements removed from the editor.
-      conversationMemory = options.kind === "always" ? "" : await this.conversationMemoryCoordinator.assemble(settings, history, state.activeConversationStreamId, tokenSource.token);
+      if (options.kind === "always") conversationMemory = "";
+      else {
+        const memoryHistory = await this.prepareRequestHistory(history, state.activeConversationStreamId);
+        if (tokenSource.token.isCancellationRequested) return { ok: false };
+        conversationMemory = await this.conversationMemoryCoordinator.assemble(settings, memoryHistory, state.activeConversationStreamId, tokenSource.token);
+      }
     } catch (error) {
       this.patchGuidanceSession({ statusMessage: { kind: "warning", text: error instanceof Error ? error.message : "会話を引き継げません。" } });
       return { ok: false };
     }
     if (tokenSource.token.isCancellationRequested) { tokenSource.dispose(); return { ok: false }; }
     if (referenceLocalOnly && !isVerifiedReferenceLocalModel(this.connectionService.getConnectedModel())) {
-      throw new ReferenceContextError("ローカル限定の参照資料・会話を含むため、確認済みのローカルLLMで続けてください。");
+      throw new ReferenceContextError(this.explainReferenceStop("ローカル限定の参照資料・会話を含むため、確認済みのローカルLLMで続けてください。", inheritedSourceIds));
     }
-    await this.referenceContext?.validate(prepared.context.referenceDocuments ?? [], prepared.context.referenceRevision ?? -1);
-    if (tokenSource.token.isCancellationRequested || this.activeGuidanceRequest?.id !== requestId) {
-      tokenSource.dispose();
-      return { ok: false };
-    }
-    if (this.protectReferenceHistory(history).some(entry => entry.requestPlan?.referenceLocalOnly) &&
-      !isVerifiedReferenceLocalModel(this.connectionService.getConnectedModel())) {
-      throw new ReferenceContextError("参照先の送信許可が変更されたため、外部送信を中止しました。");
-    }
-    const knowledgeItems = this.findReusableKnowledge(prepared.context);
-    prepared.requestPlan.referenceSourceIds = [...new Set([
-      ...(prepared.requestPlan.referenceSourceIds ?? []), ...knowledgeItems.flatMap(item => item.referenceSourceIds ?? [])
-    ])];
+    const modelProfile = deriveModelProfile(this.connectionService.getConnectedModel()?.profileSource);
+    const providerId = this.connectionService.getProviderId();
     prepared.requestPlan.categories = prepared.requestPlan.categories.map(c => c.key === "conversationHistory"
       ? { ...c, enabled: true, included: Boolean(conversationMemory), note: conversationMemory ? "要件の原文と入力予算内の会話メモリを引き継ぎます" : "過去の会話はありません" } : c);
-    prepared.requestPlan = reconcileRequestPlan(prepared.requestPlan, {
+    const reconcileForSend = (knowledgeItems: KnowledgeRecord[]) => reconcileRequestPlan(prepared.requestPlan, {
       ...prepared.requestPlan, context: prepared.context, conversationMemory, userPrompt: options.userPrompt,
       automaticObservation: prepared.automaticObservation,
-      assistanceDepth: guidanceContentDepth(this.connectionService.getProviderId(), assistanceDepth),
-      modelProfile: deriveModelProfile(this.connectionService.getConnectedModel()?.profileSource),
+      assistanceDepth: guidanceContentDepth(providerId, assistanceDepth),
+      modelProfile,
       knowledgeItems,
       feedbackTendency: options.kind === "always" ? undefined : this.currentFeedbackTendency({ kind: options.kind, assistanceDepth, slashCommand: options.slashCommand }),
       learnerBackground: options.learnerBackground
     });
+    let knowledgeItems = this.findReusableKnowledge(prepared.context);
+    let sendPlan = reconcileForSend(knowledgeItems);
+    const includedIds = new Set(sendPlan.referenceDocuments?.filter(doc => doc.included).map(doc => doc.id));
+    const includedReferences = (prepared.context.referenceDocuments ?? []).filter(doc => includedIds.has(doc.id));
+    await this.referenceContext?.validate(includedReferences, prepared.context.referenceRevision ?? -1);
+    // Planning, compression and file verification can outlast a permission change in another window.
+    const sourceIds = [...new Set([...inheritedSourceIds, ...includedReferences.map(doc => doc.sourceId)])];
+    if (this.referenceContext && (sourceIds.length || knowledgeItems.some(record => record.referenceSourceIds?.length))) {
+      await this.refreshRequestPermissions();
+      const refreshedKnowledge = this.findReusableKnowledge(prepared.context);
+      if (refreshedKnowledge.length !== knowledgeItems.length || refreshedKnowledge.some((item, index) => item !== knowledgeItems[index])) {
+        knowledgeItems = refreshedKnowledge;
+        // Knowledge comes after references in the prompt and cannot change the excerpt budget.
+        sendPlan = reconcileForSend(knowledgeItems);
+      }
+    }
+    if (tokenSource.token.isCancellationRequested || this.activeGuidanceRequest?.id !== requestId) {
+      tokenSource.dispose();
+      return { ok: false };
+    }
+    referenceLocalOnly ||= this.protectReferenceHistory(history).some(entry => entry.requestPlan?.referenceLocalOnly);
+    referenceLocalOnly ||= includedReferences.some(doc => doc.localOnly);
+    referenceLocalOnly ||= sourceIds.some(id => this.knowledgeStore.isReferenceSourceRevoked(id) !== false);
+    recordedLocalOnly ||= this.protectReferenceHistory(unprotectedHistory, undefined, true).some(entry => entry.requestPlan?.referenceLocalOnly);
+    recordedLocalOnly ||= includedReferences.some(doc => doc.localOnly && !this.isRestrictedOnlyByUnreadablePermission(doc.sourceId));
+    recordedLocalOnly ||= sourceIds.some(id => this.knowledgeStore.isReferenceSourceRevoked(id) === true);
+    if (referenceLocalOnly && !isVerifiedReferenceLocalModel(this.connectionService.getConnectedModel())) {
+      throw new ReferenceContextError(this.explainReferenceStop("参照先の送信許可が変更されたため、外部送信を中止しました。", sourceIds));
+    }
+    // 利用範囲をこのPC上に限ったナレッジを使った回答も、同じ範囲に限る。
+    const sentKnowledge = sendPlan.categories.some(category => category.key === "knowledge" && category.included) ? knowledgeItems : [];
+    const knowledgeLocalOnly = sentKnowledge.some(item => this.getKnowledgeRestriction(item) !== undefined);
+    referenceLocalOnly ||= knowledgeLocalOnly;
+    prepared.requestPlan = {
+      ...sendPlan,
+      referenceLocalOnly: recordedLocalOnly || knowledgeLocalOnly,
+      referenceSourceIds: [...new Set([...sourceIds, ...sentKnowledge.flatMap(item => item.referenceSourceIds ?? [])])]
+    };
 
     // つまずきの相談は、質問を会話に積む前に送ってよいかを確かめる（送らない場合に、回答のない質問を残さない）。
     if (options.learningTopicKey) {
@@ -1972,7 +2009,7 @@ export class NavigatorController implements vscode.Disposable {
 
     // 文脈収集の await をまたいでいるので、履歴は積む直前の最新状態から組み直す。
     // 古い state から組むと、その間に入った更新を巻き戻してしまう。
-    const nextHistory = this.protectReferenceHistory(this.sessionStore.getState().conversationHistory);
+    const nextHistory = [...this.sessionStore.getState().conversationHistory];
     let pushedUserEntry: NavigatorSessionState["conversationHistory"][number] | undefined;
     const userEntryText = resolveUserEntryText(
       options.kind,
@@ -2018,6 +2055,7 @@ export class NavigatorController implements vscode.Disposable {
       {
         conversationMemory,
         context: prepared.context,
+        includedReferenceIds: includedIds,
         automaticObservation: prepared.automaticObservation,
         referencedFilePaths: prepared.requestPlan.targetFiles
           .filter((file) => file.included)
@@ -2027,7 +2065,7 @@ export class NavigatorController implements vscode.Disposable {
         assistanceDepth,
         slashCommand: options.slashCommand,
         slashCommandScope: options.slashCommandScope,
-        knowledgeItems,
+        knowledgeItems: sentKnowledge,
         feedbackTendency: options.kind === "always"
           ? undefined
           : this.currentFeedbackTendency({
@@ -2277,15 +2315,9 @@ export class NavigatorController implements vscode.Disposable {
   }
 
   private refreshContextPreview(): void {
-    this.requestPlanCoordinator.invalidate();
     this.patchSession({
       contextPreview: this.rememberSelectionContext(this.contextCollector.collectPreview())
     });
-  }
-
-  private invalidateRequestPlan(): void {
-    this.requestPlanCoordinator.invalidate();
-    this.didChangeStateEmitter.fire();
   }
 
   /**
@@ -2321,10 +2353,18 @@ export class NavigatorController implements vscode.Disposable {
     await this.conversationCoordinator.persist();
   }
 
-  private patchGuidanceSession(partial: Partial<NavigatorSessionState>): void {
+  /**
+   * 画面側は通知の番号で「新しく起きた通知か」を判断する（文面が同じでも、番号が変われば表示し直す）。
+   * 自動助言を見送った・中止したときに繰り返し出る同じ文面の通知は、番号を変えずに再表示を避ける。
+   */
+  private patchGuidanceSession(partial: Partial<NavigatorSessionState>, automatic = false): void {
+    const { statusMessage } = partial;
+    if (statusMessage && !(automatic && statusMessage.text === this.lastGuidanceNotice?.text)) {
+      this.lastGuidanceNotice = { revision: (this.lastGuidanceNotice?.revision ?? 0) + 1, text: statusMessage.text };
+    }
     this.patchSession({
       ...partial,
-      ...(partial.statusMessage ? { statusMessage: { ...partial.statusMessage, scope: "guidance" as const } } : {})
+      ...(statusMessage ? { statusMessage: { ...statusMessage, scope: "guidance" as const, revision: this.lastGuidanceNotice?.revision } } : {})
     });
   }
 
@@ -2444,9 +2484,11 @@ export class NavigatorController implements vscode.Disposable {
     return this.contextCollector.collectGuidanceContextWithWorkspace(settings, baseContext);
   }
 
-  private async attachReferenceContext(prepared: PreparedGuidanceRequest, question: string, activePath?: string): Promise<PreparedGuidanceRequest> {
+  private async attachReferenceContext(prepared: PreparedGuidanceRequest, question: string, search?: ReferenceSearchRequest): Promise<PreparedGuidanceRequest> {
     if (!this.referenceContext) return prepared;
-    const resolved = await this.referenceContext.resolve(prepared.context, question, activePath, true);
+    const resolved = await this.referenceContext.resolve(prepared.context, question, {
+      activePath: prepared.referenceActiveFilePath, fresh: true, search, verifiedLocal: this.isConnectedModelVerifiedLocal()
+    });
     const { sent, withheld } = splitReferencesForDestination(resolved, this.isConnectedModelVerifiedLocal());
     return this.requestPlanCoordinator.externalize({ ...prepared,
       context: { ...prepared.context, referenceDocuments: sent, withheldReferenceDocuments: withheld, referenceRevision: this.referenceContext.revision }
@@ -2454,17 +2496,13 @@ export class NavigatorController implements vscode.Disposable {
   }
 
   /**
-   * Re-apply the local-only boundary for the provider chosen by routing. Withheld excerpts carry no
-   * text, so a local destination that can use them resolves again; any other destination only drops.
+   * Re-rank against the new destination's eligible sources after a local/cloud routing change.
    */
-  private async applyReferenceDestination(prepared: PreparedGuidanceRequest, question: string, activePath?: string): Promise<PreparedGuidanceRequest> {
+  private async applyReferenceDestination(prepared: PreparedGuidanceRequest, question: string): Promise<PreparedGuidanceRequest> {
     if (!this.referenceContext) return prepared;
     const local = this.isConnectedModelVerifiedLocal();
-    if (local && prepared.context.withheldReferenceDocuments?.length) return this.attachReferenceContext(prepared, question, activePath);
-    if (local || !prepared.context.referenceDocuments?.some(doc => doc.localOnly)) return prepared;
-    const { sent, withheld } = splitReferencesForDestination(prepared.context.referenceDocuments, false);
-    return this.requestPlanCoordinator.externalize({ ...prepared, context: { ...prepared.context, referenceDocuments: sent,
-      withheldReferenceDocuments: [...(prepared.context.withheldReferenceDocuments ?? []), ...withheld] } }, question);
+    const needsRanking = local ? prepared.context.withheldReferenceDocuments?.length : prepared.context.referenceDocuments?.some(doc => doc.localOnly);
+    return needsRanking ? this.attachReferenceContext(prepared, question) : prepared;
   }
 
   private isConnectedModelVerifiedLocal(): boolean {
@@ -2481,8 +2519,130 @@ export class NavigatorController implements vscode.Disposable {
     this.patchGuidanceSession({ statusMessage: { kind: "warning", text } });
   }
 
-  private protectReferenceHistory(entries: ConversationEntry[]): ConversationEntry[] {
-    return this.referenceContext?.protectHistory(entries) ?? [...entries];
+  private async prepareReferenceHistory(entries: ConversationEntry[], streamId?: string, signal?: AbortSignal): Promise<ConversationEntry[]> {
+    if (hasReferenceProvenance(entries)) await this.refreshKnowledgePermissions(signal);
+    return this.protectReferenceHistory(entries, streamId);
+  }
+
+  private async prepareRequestHistory(entries: ConversationEntry[], streamId?: string): Promise<ConversationEntry[]> {
+    if (hasReferenceProvenance(entries)) await this.refreshRequestPermissions();
+    return this.protectReferenceHistory(entries, streamId);
+  }
+
+  /**
+   * 1回の相談の中での読み直し。一度読み直せなければ、その相談では待ち直さずローカル限定のまま扱う
+   * （排他の待ちは1回で最大10秒かかる）。その後に別の操作で読めるようになっていれば、読み直す。
+   */
+  private async refreshRequestPermissions(): Promise<void> {
+    if (this.unavailableSharedStores?.has("knowledge") && !this.knowledgeStore.permissionsReadable) return;
+    await this.refreshKnowledgePermissions(this.sharedRefreshAbort?.signal);
+  }
+
+  private async refreshKnowledgePermissions(signal?: AbortSignal): Promise<void> {
+    try {
+      await this.knowledgeStore.refresh(signal);
+      this.unavailableSharedStores?.delete("knowledge");
+    }
+    catch {
+      if (signal?.aborted) return;
+      (this.unavailableSharedStores ??= new Set()).add("knowledge");
+      this.writeDiagnostic({ event: "shared_storage_refresh_failed" });
+    }
+    finally { this.offerKnowledgeBackupRestore(); }
+  }
+
+  /** 送信を止めた理由に、送信許可を確認できない原因（ナレッジDBのバックアップ表示・復元）を添える。 */
+  private explainReferenceStop(message: string, sourceIds: readonly string[]): string {
+    if (this.knowledgeStore.usingBackup) {
+      return `${message} ナレッジDBの正本を読み込めないため、添付の送信許可を確認できません。コマンド「NaviCom: ナレッジDBをバックアップから復元」で復元できます。`;
+    }
+    if (this.knowledgeStore.permissionsReadable && sourceIds.some(id => this.knowledgeStore.isReferenceSourceRevoked(id) === undefined)) {
+      return `${message} ナレッジDBをバックアップから復元したため、添付の外部送信の許可を確認し直す必要があります。添付の利用設定で「外部AIへの送信を許可」を選び直してください。`;
+    }
+    return message;
+  }
+
+  /** 正本を読めずバックアップを表示している間、復元を一度だけ案内する。 */
+  private offerKnowledgeBackupRestore(): void {
+    if (!this.knowledgeStore.usingBackup) {
+      this.knowledgeRestoreOffered = false;
+      return;
+    }
+    if (this.knowledgeRestoreOffered) return;
+    this.knowledgeRestoreOffered = true;
+    this.writeDiagnostic({ event: "knowledge_backup_in_use" });
+    const action = "バックアップから復元";
+    void Promise.resolve(vscode.window.showWarningMessage(
+      "ナレッジDBの正本を読み込めないため、バックアップを表示しています。復元するまで、ナレッジの更新と、添付の外部送信許可の確認を止めています。", action
+    )).then(choice => choice === action ? vscode.commands.executeCommand(RESTORE_KNOWLEDGE_BACKUP_COMMAND) : undefined);
+  }
+
+  /**
+   * ナレッジDBをバックアップから復元する。バックアップには最後の取り消しが欠けている可能性があるため、
+   * 添付の外部送信の許可は、利用設定で許可し直すまで未確認として扱う。
+   */
+  public async restoreKnowledgeBackup(): Promise<void> {
+    // 正本が読めるようになっていれば復元しない（表示中の状態が古い場合に備えて読み直す）。
+    // 読み直しの失敗で、確認画面と重ねて案内を出さない。
+    this.knowledgeRestoreOffered = true;
+    await this.refreshKnowledgePermissions();
+    if (!this.knowledgeStore.usingBackup) {
+      await vscode.window.showInformationMessage("ナレッジDBの正本を読み込めています。復元の必要はありません。");
+      return;
+    }
+    const action = "復元";
+    const choice = await vscode.window.showWarningMessage("ナレッジDBをバックアップから復元しますか？", {
+      modal: true,
+      detail: "バックアップには、最後の保存（ナレッジの編集や、添付の外部送信許可の取り消し）が含まれていない可能性があります。" +
+        "そのため復元後は、取り消していない添付の外部送信の許可もすべて未確認になります。外部AIに送る添付は、利用設定で「外部AIへの送信を許可」を選び直してください。"
+    }, action);
+    if (choice !== action) return;
+    let restored: boolean;
+    try {
+      restored = await this.knowledgeStore.restoreFromBackup();
+    } catch (error) {
+      this.writeDiagnostic({ event: "knowledge_restore_failed", errorName: error instanceof Error ? error.name : "unknown" });
+      await vscode.window.showErrorMessage("ナレッジDBを復元できませんでした。しばらくしてから、もう一度コマンドを実行してください。");
+      return;
+    }
+    this.unavailableSharedStores?.delete("knowledge");
+    this.knowledgeRestoreOffered = false;
+    this.didChangeStateEmitter.fire();
+    await vscode.window.showInformationMessage(restored
+      ? "ナレッジDBを復元しました。外部AIに送る添付は、利用設定で「外部AIへの送信を許可」を選び直してください。"
+      : "ナレッジDBの正本を読み込めたため、復元しませんでした。");
+  }
+
+  /** ローカル限定の理由が、取り消しの記録を読めないことだけの添付か（添付自身の設定は外部送信可） */
+  private isRestrictedOnlyByUnreadablePermission(sourceId?: string): boolean {
+    return Boolean(sourceId) && this.knowledgeStore.isReferenceSourceRevoked(sourceId!) === undefined &&
+      this.referenceContext?.sources().some(source => source.id === sourceId && !source.localOnly) === true;
+  }
+
+  private protectReferenceHistory(entries: ConversationEntry[], streamId = this.sessionStore.getState().activeConversationStreamId,
+    confirmedOnly = false): ConversationEntry[] {
+    const context = this.referenceContext;
+    if (!context) return [...entries];
+    // ホームの下書きなど、会話と違う添付を表示している間も、会話自身の送信許可で判定する。
+    return context.protectHistory(entries, streamId && context.conversationId !== streamId
+      ? this.conversationStore.getContextSources(streamId) : undefined, confirmedOnly);
+  }
+
+  /** 旧ナレッジの元の会話で、添付の送信許可を確認できるか。添付が外されていて取り消しの有無が分からない場合は unknown。 */
+  private resolveStreamReferenceAccess(streamId: string): ReferenceAccess {
+    const plans = (this.conversationStore.get(streamId)?.entries ?? []).flatMap(entry => entry.requestPlan ?? []);
+    if (plans.some(plan => plan.referenceLocalOnly)) return "localOnly";
+    const sources = this.conversationStore.getContextSources(streamId);
+    const ids = plans.flatMap(plan => plan.referenceSourceIds ?? plan.referenceDocuments?.map(doc => doc.sourceId) ?? []);
+    return ids.length && ids.every(id => sources.some(source => source.id === id && !source.localOnly)) ? "permitted" : "unknown";
+  }
+
+  /** 添付資料の送信許可による、ナレッジの利用範囲の制限。 */
+  private getKnowledgeRestriction(record: KnowledgeRecord): "verifiedLocal" | "unknown" | undefined {
+    const ids = record.referenceSourceIds ?? [];
+    if (record.referenceAccess === "localOnly" || (ids.length && this.referenceContext?.hasRestrictedSource(ids))) return "verifiedLocal";
+    if (!ids.length || record.referenceAccess === "permitted") return undefined;
+    return this.referenceContext?.canReuseReferenceSources(ids) ? undefined : "unknown";
   }
 
   private currentFeedbackTendency(scope: FeedbackTendencyScope) {
@@ -2495,7 +2655,7 @@ export class NavigatorController implements vscode.Disposable {
     return this.knowledgeStore.findReusable(context, 3, record =>
       !(this.knowledgeBackfillPending && record.sourceAdviceId && !record.referenceSourceIds?.length) &&
       (!record.localOnly || conversationDestination(this.connectionService.getConnectedModel()).local) &&
-      (!record.referenceSourceIds?.length || Boolean(this.referenceContext?.canReuseReferenceSources(record.referenceSourceIds))));
+      (this.getKnowledgeRestriction(record) === undefined || this.isConnectedModelVerifiedLocal()));
   }
 
   private clearSelectionAfterContextCapture(kind: GuidanceKind, context: GuidanceContext): void {

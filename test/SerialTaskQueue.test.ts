@@ -36,3 +36,16 @@ test("先行タスクの失敗後も後続タスクを実行する", async () =>
   await assert.rejects(failed, /expected/);
   assert.equal(await recovered, "ok");
 });
+
+test("待機中のタスクは先行タスクの終了を待たず中断できる", { timeout: 1000 }, async () => {
+  const queue = new SerialTaskQueue();
+  let releaseFirst!: () => void;
+  const first = queue.run(() => new Promise<void>(resolve => { releaseFirst = resolve; }));
+  const controller = new AbortController();
+  const pending = queue.run(async () => assert.fail("中断した処理が実行された"), controller.signal);
+  controller.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  releaseFirst();
+  await first;
+  assert.equal(await queue.run(async () => "ok"), "ok");
+});

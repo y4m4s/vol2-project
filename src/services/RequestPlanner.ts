@@ -16,6 +16,8 @@ import { applySkillContextPreset, getSkillContextPreset } from "./contextPreset"
 import { isPathExcluded } from "./globMatch";
 
 export interface PreparedGuidanceRequest {
+  /** Captured editor path for host-side rule matching, kept outside the provider context. */
+  referenceActiveFilePath?: string;
   automaticObservation?: AutomaticGuidanceObservation;
   context: GuidanceContext;
   requestPlan: RequestPlanSnapshot;
@@ -78,6 +80,7 @@ export class RequestPlanner {
     const finalContext = applySkillContextPreset(filteredContext, slashCommand);
 
     return {
+      referenceActiveFilePath: context.activeFilePath,
       automaticObservation: observation,
       context: finalContext,
       requestPlan: {

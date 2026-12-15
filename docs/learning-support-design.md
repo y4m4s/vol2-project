@@ -5,6 +5,7 @@
 - 位置づけ: Phase 1〜4 全体の調査と技術設計。Phase 1・2 で実装した範囲の仕様は [18. 学習プロファイルと既知言語との比較](18-learning-profile-and-comparison.md)、Phase 3a の仕様は [19. つまずき検知のシャドーモード](19-stuck-detection-shadow-mode.md) を参照
 - 状況: Phase 1（学習プロファイル・`/compare`・質問文での明示要求）と Phase 2（比較の自動判定・提案チップ・自動で含める）、Phase 3a（つまずき検知のシャドーモード。仕様は [19](19-stuck-detection-shadow-mode.md)）と Phase 3b（介入。仕様は [20](20-stuck-interventions.md)）は実装済み。Phase 4（反応による間隔調整・オプトインの解決履歴）と、§2.2 の苦手分野の集計（設定画面での表示）も実装済み。仕様は [21](21-learning-history.md) を参照
 - 実装時の変更: §3.4 の「学習中の言語」の固定は採用せず、常に編集中のファイルの言語を使う（詳細は 18 を参照）
+- 実装時の変更: 送信前の詳細プレビューを削除した。学習プロファイルと自動判断情報の利用は、回答と一緒に保存する送信計画に記録する。
 - 実装時の変更: Phase 2 では `LearningSupportCoordinator` を設けず、比較の判定は `ComparisonPolicy`（純関数）、チップの状態は `NavigatorController` に置いた。Phase 3a でも設けず、つまずき検知は `StuckSignalTracker`（純粋ロジック）と `StuckDetectionCoordinator`（VS Code との接続）に分けた。つまずき検知の設定は `stuckDetection.enabled` ではなく、学習プロファイルの `stuckDetectionEnabled` に置いた
 - 表記: **［事実］** はコードまたは `docs/` で確認した内容、**［推測］** は設計上の仮説や未検証の見込み
 - 改訂: **r2（2026-11-26）** 外部レビューの指摘7点を反映した。変更点の一覧は §11、変更した節には「〔r2〕」を付けた
@@ -87,7 +88,7 @@ sequenceDiagram
 | 表示 | 会話ストリームに `NaviCom（自動・次の一手）` などのラベル付きで保存・表示する。`no_advice` はフロート通知のみ（連続した none は履歴に残さない） | `shared/automaticGuidance.ts`、`views/screens/s04-conversation.tsx` |
 | 無視・却下の仕組み | 回答ごとの Good/Bad 評価と理由（`too_long` / `off_topic` / `gives_answer` / `too_vague` など）、自動助言の一時停止トグル、モード切替。**「この種の提案を今後出さない」という却下機能はない** | `FeedbackStore.ts`（`advice_kind` 列あり）、`shared/feedback.ts`、`messages.ts` `toggleAutoPause` |
 | コンテキスト・トークン制御 | `ContextBudget`、推論強度（low/high）による出力上限、`RequestPlanner` による送信予定カテゴリの開示と除外 glob の適用、日次トークン上限、`UsageMeter` | `RequestPlanner.ts`、`UsageMeter.ts`、`GuidanceDepthPolicy.ts` |
-| 送信内容の透明性 | `ContextCategoryKey` ごとに送信予定を表示し、実際にプロンプトへ入ったブロックと照合する（`onBlock` コールバック） | `RequestPlanner.ts`、`docs/request-plan-transmission.md`、`RequestPlanDisclosure.tsx` |
+| 送信内容の透明性 | `ContextCategoryKey` ごとに送信予定を表示し、実際にプロンプトへ入ったブロックと照合する（`onBlock` コールバック） | `RequestPlanner.ts`、`docs/request-plan-transmission.md` |
 
 #### 既存機能の拡張で済む部分と、新しい仕組みが必要な部分
 
@@ -1308,6 +1309,12 @@ Phase 1 は、上の決定のもとで着手できる。
 | 〔r3〕H-2（再掲） | 再発の時間窓。消滅した時刻から数え、墓標の保持期間も兼ねる | 3 分 |
 | 〔r3〕H-16 | 生成後の陳腐化による破棄の上限 | 2 回 |
 | 〔r3〕H-17 | 再判定の試行回数の上限（初回を含む） | 2 回 |
+| H-18 | 長期化（証拠群 F） | 見えている時間 5 分・30 秒の時間帯 4 つ以上の周辺編集・+3 |
+| H-19 | A・F を減衰させずに保つ時間（最後の周辺編集から） | 2 分 |
+| H-20 | 再発に数える下限（直前に見えていた時間・消えていた時間） | 15 秒・3 秒 |
+| H-21 | 診断のない領域の論題の likely | 4 |
+
+H-18〜H-21 は実装後の精査で追加した。§4.2 の表のままでは、減衰のため「直らないエラー」と「診断の出ない論理の間違い」が likely に届かず、入力中の点滅が再発として届いていた。現行の規則は [19. つまずき検知](19-stuck-detection-shadow-mode.md) を正とする。
 
 ## Phase 3b の実装注記
 

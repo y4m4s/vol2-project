@@ -19,24 +19,32 @@ export async function openDatabaseWithBackup<T>(
   uri: vscode.Uri,
   Database: new (data?: Uint8Array) => T
 ): Promise<T> {
+  return (await readDatabaseSnapshot(uri, data => new Database(data))).database;
+}
+
+/** Report when the snapshot came from the previous version of the database. */
+export async function readDatabaseSnapshot<T>(uri: vscode.Uri, open: (data?: Uint8Array) => T): Promise<{
+  database: T;
+  source: "primary" | "backup" | "new";
+}> {
   const backupUri = uri.with({ path: `${uri.path}.bak` });
   const primary = await readFileIfExists(uri);
   if (!primary) {
     const backup = await readFileIfExists(backupUri);
     if (backup) {
       console.warn(`Restoring missing database from ${backupUri.toString()}.`);
-      return new Database(backup);
+      return { database: open(backup), source: "backup" };
     }
-    return new Database();
+    return { database: open(), source: "new" };
   }
 
   try {
-    return new Database(primary);
+    return { database: open(primary), source: "primary" };
   } catch (primaryError) {
     const backup = await readFileIfExists(backupUri);
     if (!backup) throw primaryError;
     console.warn(`Restoring unreadable database from ${backupUri.toString()}.`, primaryError);
-    return new Database(backup);
+    return { database: open(backup), source: "backup" };
   }
 }
 

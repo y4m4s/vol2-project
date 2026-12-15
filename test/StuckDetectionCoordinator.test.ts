@@ -117,6 +117,16 @@ test("除外ファイルとワークスペース外のファイルは追跡し�
   assert.equal(outside.logs.length, 0);
 });
 
+test("警告が多いファイルでも、後に並ぶエラーを追跡する", () => {
+  const env = setup();
+  const warnings = Array.from({ length: 80 }, (_, line) => ({ ...typeError(line) as object, severity: 1 }));
+  diagnosticsByUri.set(env.document.uri.toString(), [...warnings, typeError(200)]);
+  env.coordinator.noteDiagnostics([env.document.uri]);
+  const tracker = (env.coordinator as unknown as { tracker: { snapshot(now: number): unknown[] } }).tracker;
+  assert.equal(tracker.snapshot(0).length, 1);
+  env.coordinator.dispose();
+});
+
 test("開いていない文書の診断（ワークスペース全体の再解析）は読まない", () => {
   const env = setup();
   let reads = 0;

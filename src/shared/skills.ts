@@ -163,8 +163,18 @@ export const SKILLS = {
       [
         // 学習者背景に書かれた既知の言語1つと比べながら、学習中の言語での現在のコード（選択範囲があればそこ）を説明してください。
         "Explain the current code (the selection, if any) in the language being learned by comparing it with the single known language given in the learner background.",
-        // 構成: (1) 既知の言語での対応する書き方・考え方、(2) 実行時の挙動・型・エラー処理などの具体的な違い、(3) 学習中の言語で気をつける点。
-        "Structure: (1) the corresponding way of writing or thinking in the known language, (2) concrete differences in runtime behavior, typing, or error handling, (3) what to watch for in the language being learned.",
+        // 構成: (1) 既知の言語での対応する書き方・考え方、(2) 実行時の挙動・型・エラー処理などの具体的な違い、該当するときだけ (3) 既知の言語の感覚のままだと誤解する点（どの感覚が、学習中の言語ではどうなるか）。
+        "Structure: (1) the corresponding way of writing or thinking in the known language, (2) concrete differences in runtime behavior, typing, or error handling, and only when one applies, (3) a habit from the known language that leads to a wrong expectation here: name the habit and state what the language being learned does instead.",
+        // 主題は、ユーザーの質問、または学習者背景の「着目する概念」にしてください。どちらもなければ、コード（選択範囲があればそこ）に実際に出てくる書き方のうち、2つの言語で違いが大きいものを1〜2個選んでください。
+        "Topic: follow the user's question, or the concept given in the learner background. If there is neither, choose one or two constructs that actually appear in the code (the selection, if any) and differ meaningfully between the two languages, such as variable scope, error handling, iteration, or typing.",
+        // (3) はコードのレビューではありません。書く前に、同じ処理を既知の言語で書いたら挙動が変わるかを確かめ、変わらないなら (3) を省いてください。
+        "Part (3) is not a code review. Before writing it, check whether the same logic written in the known language would behave differently; if it would behave the same, omit (3).",
+        // 両方の言語に当てはまることを「違い」として書かないでください。
+        "Do not present something that holds in both languages as a difference.",
+        // 診断は比較の補足です。質問が診断についてのものか、選んだ主題の言語差の説明に使えるときだけ取り上げてください。
+        "Diagnostics are supporting evidence, not the topic: use one only if the user's question is about it or it illustrates a language difference in the chosen topic.",
+        // 未使用などの軽い診断と、診断の直し方には触れないでください。実行を妨げる診断は、最後に1文だけ添えてかまいません。
+        "Otherwise do not mention minor diagnostics such as unused names, and do not suggest how to fix diagnostics. A diagnostic that would prevent the code from running may be noted in one short closing sentence.",
         // 構文が似ているだけで同じだと言わないでください。違いを少なくとも1つ具体的に述べてください。
         "Never claim equivalence from similar syntax alone; state at least one concrete difference.",
         // 既知の言語に直接対応する仕組みがなければ、無理に対応付けず、対応がないことと理由を短く述べてください。

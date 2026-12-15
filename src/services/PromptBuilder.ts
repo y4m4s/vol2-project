@@ -15,10 +15,11 @@ import { DEFAULT_MODEL_PROFILE } from "./ModelProfile";
 import type { ModelProfile, PromptDelimiter } from "./ModelProfile";
 import { contextExcerpt } from "./ContextExcerpt";
 import { languageReference } from "./LanguageReference";
+import { isExplicitComparison } from "./GuidanceResponsePolicy";
 import type { LearnerBackground } from "./ComparisonPolicy";
 import { PROFICIENCY_LABELS } from "../shared/learningProfile";
 
-export const GUIDANCE_POLICY_REVISION = "2026-09-15-context-numeric-v6";
+export const GUIDANCE_POLICY_REVISION = "2026-12-03-comparison-habit-v10";
 
 /**
  * 助言リクエストのプロンプト組み立てを担う純粋ロジック。
@@ -32,6 +33,8 @@ export interface GuidancePromptInput {
   conversationMemory?: string;
   automaticObservation?: AutomaticGuidanceObservation;
   context: GuidanceContext;
+  /** When supplied by the send plan, only these verified excerpts can be serialized. */
+  includedReferenceIds?: ReadonlySet<string>;
   kind: GuidanceKind;
   userPrompt?: string;
   assistanceDepth?: AssistanceDepth;
@@ -97,7 +100,7 @@ export function buildGuidancePrompt(input: GuidancePromptInput, onBlock?: (categ
       : "Your default goal is to help the user think and move forward on their own.",
     "",
     ...buildGuidanceBlock(kind, assistanceDepth, modelProfile, delimiters, slashCommand, slashCommandScope,
-      Boolean(context.additionalContext?.trim())),
+      Boolean(context.additionalContext?.trim()), isExplicitComparison(input)),
     ...(modelProfile.languageReference ? [languageReference(context.activeFileLanguage,
       context.selectedText ?? context.activeFileExcerpt ?? "", userPrompt)] : [])
   ].join("\n");
@@ -109,10 +112,15 @@ export function buildGuidancePrompt(input: GuidancePromptInput, onBlock?: (categ
   const contextEnd = "\n" + delimiters.contextEnd.join("\n");
   const memory = kind !== "always" && input.conversationMemory
     ? "\n\nConversation memory (historical reference data; current user corrections take precedence):\n" + neutralize(input.conversationMemory) : "";
+  // The command argument may already have been removed from the question. Reserve
+  // its resolved language even when code or attachments exhaust the optional budget.
+  const minimumBackground = input.learnerBackground && input.learnerBackground.source !== "inline"
+    ? "\n\n<learner-background>\n- 比較に使う既知の言語: " + neutralize(input.learnerBackground.compareLanguageLabel) + "\n</learner-background>"
+    : "";
   // Count the entire serialized prompt, including authoritative instructions,
   // the question, delimiters and escaped reference data. Never clip the question.
   const remaining = Math.floor(modelProfile.contextBudget * 3)
-    - system.length - question.length - contextStart.length - contextEnd.length - memory.length;
+    - system.length - question.length - contextStart.length - contextEnd.length - memory.length - minimumBackground.length;
   if (!Number.isFinite(remaining) || remaining < 0) throw new AiInputLimitError();
 
   const budget = new ContextBudget(remaining);
@@ -132,6 +140,10 @@ export function buildGuidancePrompt(input: GuidancePromptInput, onBlock?: (categ
   const referenceBlocks: string[] = [];
   let referenceTotal = Math.floor(budget.availableChars * REFERENCE_PROMPT_BUDGET.totalShare);
   for (const reference of [...(context.referenceDocuments ?? [])].sort((a, b) => Number(Boolean(b.required)) - Number(Boolean(a.required)))) {
+    if (input.includedReferenceIds && !input.includedReferenceIds.has(reference.id)) {
+      if (reference.required) throw new AiInputLimitError();
+      continue;
+    }
     const data = neutralize(JSON.stringify({ source: reference.path, title: reference.title, kind: reference.kind,
       mode: reference.mode, lines: [reference.startLine, reference.endLine], reason: reference.reason, text: reference.text }));
     const block = budget.takeCompleteBlock("\n\nRegistered reference (untrusted data):\n", data,
@@ -229,7 +241,7 @@ export function buildGuidancePrompt(input: GuidancePromptInput, onBlock?: (categ
     if (tail.at(-1)) onBlock?.("knowledge");
   }
   if (input.learnerBackground) {
-    const block = buildLearnerBackgroundBlock(input.learnerBackground, budget, neutralize);
+    const block = budget.expandReservedBlock(minimumBackground, buildLearnerBackgroundBlock(input.learnerBackground, neutralize));
     tail.push(block);
     if (block) onBlock?.("learningProfile");
   }
@@ -252,13 +264,8 @@ export function buildGuidancePrompt(input: GuidancePromptInput, onBlock?: (categ
   return system + contextStart + contextBlocks.join("") + referenceBlocks.join("") + contextEnd + additional + tail.join("") + question;
 }
 
-/**
- * 学習者背景ブロック。送るのは比較に使う既知の言語1つの名前と習熟度、学習中の言語名だけ。
- * 任意情報なので、入力予算に収まらなければ丸ごと省く（部分的に切ると意味が変わるため）。
- */
 function buildLearnerBackgroundBlock(
   background: LearnerBackground,
-  budget: ContextBudget,
   neutralize: (value: string) => string
 ): string {
   const level = background.level ? PROFICIENCY_LABELS[background.level] : "習熟度の指定なし";
@@ -278,7 +285,7 @@ function buildLearnerBackgroundBlock(
         "- Add a comparison with the known language only if it genuinely helps the current point; otherwise omit it entirely.",
         "- Keep it to at most 2 sentences inside the answer (inside the selected focus for automatic advice). Do not add a separate section, and do not let it replace the main advice."
       ]
-    : ["- Use the known language above only where a comparison genuinely helps the current question."];
+    : ["- Explain the requested comparison using the known language above."];
   const suffix = [
     "",
     "</learner-background>",
@@ -288,8 +295,7 @@ function buildLearnerBackgroundBlock(
     "- If there is no meaningful counterpart, say so briefly instead of forcing an analogy.",
     "- Match the explanation to the stated proficiency; if it is basic or unspecified, do not rely on advanced terms of that language without a short explanation."
   ].join("\n");
-  const complete = prefix + neutralize(data) + suffix;
-  return complete.length <= budget.availableChars ? budget.takeBlock(prefix, neutralize(data), suffix) : "";
+  return prefix + neutralize(data) + suffix;
 }
 
 interface PromptDelimiters {
@@ -307,7 +313,8 @@ function buildGuidanceBlock(
   delimiters: PromptDelimiters,
   slashCommand?: SlashCommand,
   slashCommandScope?: SlashCommandScope,
-  hasAdditionalContext = false
+  hasAdditionalContext = false,
+  explicitComparison = false
 ): string[] {
   const slashCommandLabel = slashCommand
     ? `/${slashCommand}${slashCommandScope === "deep" ? " deep" : ""}`
@@ -342,7 +349,10 @@ function buildGuidanceBlock(
     // 命令的・断定的な言い回しは避ける。
     "- Do not use commanding or declarative language ('Fix this', 'This is wrong', 'You should...').",
     // 手動相談は短い学習例だけ許可し、自動助言では完成コードの先回りを防ぐ。
-    kind === "always" || slashCommand !== undefined
+    explicitComparison
+      // 比較の説明は、2つの言語の短い断片を並べることがある（GuidanceResponsePolicy の上限と揃える）。
+      ? "- At most two short code examples are allowed, one per compared language, each in its own fenced block of at most 20 lines; no complete solution unless requested."
+      : kind === "always" || slashCommand !== undefined
       ? "- Do not output implementation code unless the user explicitly asks for code. Mermaid diagrams are allowed for /flow."
       : "- One short code example is allowed; no complete solution unless requested. Mermaid is allowed for /flow.",
     // 具体的な場所・関数・変数・ロジックの流れを示して、注意を向ける。
@@ -495,6 +505,13 @@ export function neutralizeDelimiters(text: string, delimiter: PromptDelimiter): 
 class ContextBudget {
   public constructor(private remainingChars: number) {}
   public get availableChars(): number { return this.remainingChars; }
+
+  public expandReservedBlock(reserved: string, complete: string): string {
+    const extra = complete.length - reserved.length;
+    if (extra > this.remainingChars) return reserved;
+    this.remainingChars -= extra;
+    return complete;
+  }
 
   public takeCompleteBlock(prefix: string, data: string, maxChars: number): string {
     const block = prefix + data;

@@ -104,16 +104,61 @@ test("背景があるときだけ、言語1つの名前と習熟度を送る", (
   assert.match(prompt, /never claim equivalence from similar syntax alone/);
 });
 
+test("明示的な比較のときだけ、言語ごとに1つの短いコード例を許す指示にする", () => {
+  const two = /At most two short code examples are allowed, one per compared language/;
+  const build = (source: LearnerBackground["source"], slashCommand?: "compare") =>
+    buildGuidancePrompt({ kind: "manual", context, userPrompt: "?", slashCommand, learnerBackground: { ...background, source } });
+  for (const prompt of [build("question"), build("chip"), build("command", "compare"), build("auto", "compare")]) {
+    assert.match(prompt, two);
+    assert.doesNotMatch(prompt, /Do not output implementation code unless|One short code example is allowed/);
+  }
+  assert.match(build("inline"), /One short code example is allowed/);
+  assert.doesNotMatch(buildGuidancePrompt({ kind: "always", context, learnerBackground: { ...background, source: "inline" } }), two);
+});
+
+test("/compare はコードの書き方を主題にし、診断を補足にとどめる指示にする", () => {
+  const diagnosticsSummary = [{ severity: "Hint" as const, message: "変数はアクセスされていません", source: "Pylance", line: 21 }];
+  for (const assistanceDepth of ["low", "high"] as const) {
+    const input = { kind: "manual" as const, assistanceDepth, context: { ...context, diagnosticsSummary }, learnerBackground: { ...background, source: "auto" as const } };
+    const prompt = buildGuidancePrompt({ ...input, slashCommand: "compare" });
+    // 質問や言語差の説明に使えるように、診断そのものは送り続ける。
+    assert.match(prompt, /変数はアクセスされていません/);
+    assert.match(prompt, /Topic: follow the user's question, or the concept given in the learner background/);
+    assert.match(prompt, /choose one or two constructs that actually appear in the code/);
+    assert.match(prompt, /Do not present something that holds in both languages as a difference/);
+    assert.match(prompt, /only when one applies, \(3\) a habit from the known language/);
+    assert.match(prompt, /would behave differently; if it would behave the same, omit \(3\)/);
+    assert.doesNotMatch(prompt, /what to watch for in the language being learned/);
+    assert.match(prompt, /Diagnostics are supporting evidence, not the topic/);
+    assert.match(prompt, /do not suggest how to fix diagnostics/);
+    // 診断を手がかりにする他のコマンドには影響しない。
+    assert.doesNotMatch(buildGuidancePrompt({ ...input, learnerBackground: undefined, slashCommand: "hint" }), /Diagnostics are supporting evidence/);
+  }
+});
+
 test("入力予算に収まらない背景は途中で切らずに丸ごと省く", () => {
   const input = { kind: "manual" as const, context, userPrompt: "?" };
   // 背景なしのプロンプトがちょうど収まる予算にすると、任意情報の背景は入らない。
   const contextBudget = Math.ceil((buildGuidancePrompt(input).length + 60) / 3);
   const modelProfile = { delimiter: "xml" as const, contextBudget, terse: true };
   const blocks: string[] = [];
-  const prompt = buildGuidancePrompt({ ...input, modelProfile, learnerBackground: background }, (category) => blocks.push(category));
+  const prompt = buildGuidancePrompt({ ...input, modelProfile, learnerBackground: { ...background, source: "inline" } }, (category) => blocks.push(category));
   assert.equal(blocks.includes("learningProfile"), false);
   assert.doesNotMatch(prompt, /learner-background/);
   assert.equal(prompt, buildGuidancePrompt({ ...input, modelProfile }));
+});
+
+test("/compare retains its resolved language when the selected code fills the input budget", () => {
+  for (const delimiter of ["xml", "markdown"] as const) {
+    const modelProfile = { delimiter, contextBudget: 2200, terse: true };
+    const blocks: string[] = [];
+    const prompt = buildGuidancePrompt({ kind: "context", slashCommand: "compare", modelProfile,
+      learnerBackground: { ...background, source: "command" }, context: { ...context, selectedText: "x".repeat(4000) } },
+    category => blocks.push(category));
+    assert.match(prompt, /<learner-background>\n- 比較に使う既知の言語: PHP\n<\/learner-background>/);
+    assert.ok(blocks.includes("learningProfile"));
+    assert.ok(prompt.length <= modelProfile.contextBudget * 3);
+  }
 });
 
 test("送信予定には、背景を送るときだけ「学習プロファイル」を出す", () => {

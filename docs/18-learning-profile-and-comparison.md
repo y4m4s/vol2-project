@@ -41,10 +41,11 @@
 | R8 チップのクリック | — | — | **背景**（提案時の言語・概念に固定） | — |
 
 - プロファイルが未登録なら、`/compare` は案内、それ以外はすべて「なし」
-- `/compare` の引数: 未登録の言語・複数の言語は案内（差し替えない）。学習中の言語と同じ言語も案内
+- `/compare` の先頭引数には言語の表示名・ID・別名を使える（例 `/compare C`、`/compare c`）。続く質問文でも「Pythonと比べて」のような明示指定を認識する。指定が複数の比較先に分かれた場合、未登録の場合、学習中の言語と同じ場合は案内を表示する。
 - 比較の語の判定: 言語名の **直後** に「でいう」「と比べ」「と比較」「との違い」「の違い」「みたいな」「のような」「に相当」「風に」「比較」「vs」が続く場合だけを明示要求とする。言語名が出てきただけ（「PHPのバージョンの違い」など）は数えない
 - 学習中の言語自体への言及（「TypeScriptとPHPの違い」の TypeScript）は、指定された言語の数に含めない
 - 言語名の検出は単語の一部や拡張子を拾わない（`JavaScript` の `Java`、`index.ts` の `ts`、`Node.js` の `js`）。`Go` は大文字小文字を区別する
+- 単独の「C」は、案C・変数C・型パラメータ C など言語以外の名前にも使うため、文頭・句読点・助詞の直後で比較の語が続くとき（「これはCでいうと」）か、ほかの言語名と並ぶとき（「TypeScriptとCの違い」）だけ C 言語とみなす。「C言語」はほかの言語名と同じ条件で数える
 - `no_advice` の後にはチップを出さない。チップは1つだけで、次の回答が出たら消える
 
 ### 比較言語の決定順
@@ -80,19 +81,21 @@ R1・R5 で使う。次の順に判定し、最初に当たった理由で「適
 | 質問文の語（例:「Promise」「インターフェース」） | カーソルの前後3行のコードにキーワードがあること、または同じ概念の診断 |
 
 - TS2322 のように、単なるプリミティブ同士の不一致（`string` と `number`）でも出る診断は、構造的型付けの候補にしない
+- TSX のジェネリクス判定には、型引数付きの関数呼び出し・型パラメータ宣言などの構文、または対応する診断を使う。`<Button>OK</Button>` のような要素だけでは比較を提案しない。
 - 「文字列と数値の扱い」（`primitive_types`）はカタログにあるが、誤った類推の危険が比較的大きいため無効（評価で効果を確かめてから有効にする）
 - 証拠（診断コード・周辺のコード・カーソル行）はローカルの判定にだけ使い、プロンプトには入れない。送信用の `DiagnosticSummary` は変えていない（`ContextCollector.collectComparisonEvidence`）
 - 送信対象から除外したファイル（保護パターン・追加の除外パターン。`RequestPlanner.isFileExcluded` と同じ規則）では証拠を集めない。そのため除外ファイルでは、`suggest` / `auto` の提案や背景は出ない（明示要求の `/compare` などでは、言語だけの背景を送る）
 - 証拠の読み取り量は固定する。診断は先頭20件、診断ごとの周辺コードは「開始行の2行前〜終了行の2行後」を最大7行、カーソル付近は前後3行。読む行数は全体で120行、1行は400文字まで（文書全体を覆う診断でも同期走査しない）
 
-## プロンプトと送信予定
+## プロンプトと送信計画
 
 - `PromptBuilder` は `learnerBackground` があるときだけ、`<learner-background>` ブロックを末尾（ナレッジの後）に追加する。内容は学習中の言語名、比較に使う言語1つの名前・習熟度、特定できたときは概念名と対応の説明だけ
 - ブロックには「違いを少なくとも1つ述べる」「構文が似ているだけで同じだと言わない」「対応がなければ無理に類推しない」「他の言語を持ち出さない」「習熟度に合わせる」の制約を付ける
 - `auto` で含める背景（`source: "inline"`）には、加えて「役立つときだけ、回答（自動助言では選んだ focus）の中に2文以内で添える。独立した節にしない」の制約を付ける
-- 任意情報なので、入力予算に収まらなければ途中で切らずに丸ごと省く。閉じタグは区切り注入対策で無効化する
-- 送信予定には、背景を送るときだけ「学習プロファイル」カテゴリが表示される
-- 背景を送らない場合、プロンプト・送信予定・自動助言の fingerprint は従来と同一（評価シナリオ 78 件 × 推論強度 2 種で一致を確認）。自動助言の fingerprint には背景を含めない（同じ文脈では再送しない）
+- 明示要求（質問文・`/compare`・提案のクリック）では、解決した比較先の言語名を必須入力として先に確保する。予算が厳しければ習熟度・概念などの補足を省き、必須入力も収まらないときは送信を止める。自動で含める比較は背景全体を省略できる。閉じタグは区切り注入対策で無効化する。
+- 背景を送るときだけ、送信計画に「学習プロファイル」カテゴリを記録する
+- 背景を送らない場合、プロンプト・送信計画・自動助言の fingerprint は従来と同一（評価シナリオ 78 件 × 推論強度 2 種で一致を確認）。自動助言の fingerprint には背景を含めない（同じ文脈では再送しない）
+- 明示要求では、コードの例を言語ごとに1つ（合わせて2ブロック、各20行・1,000文字以内）まで許す。プロンプトの指示と回答の検査（`GuidanceResponsePolicy`）で同じ上限を使う。完成した解答は、ユーザーがコードを明示的に頼んだときだけ許す
 - 自動助言の JSON 契約は変えていない。比較を実際に提示したかは、回答が比較の言語の表示名・別名に言及したかで判定し、提示済みとして記録する。別の語の一部（「JavaScript」の「Java」、「CSS」の「C」、「Google」の「Go」など）は言及に数えない
 - `/compare` の指示は `shared/skills.ts` のレジストリにある。送る文脈は `/hint` と同じ（アクティブファイル、選択範囲、Diagnostics、最近の編集）
 
@@ -137,8 +140,8 @@ NaviCom Diagnostics に次を記録する。質問文・コード・診断メッ
 | 保存 | `src/services/LearningProfileService.ts`、`src/extension.ts` |
 | 比較の判定 | `src/services/ComparisonPolicy.ts`（`assessComparison`、`resolveComparisonRequest`、`resolveSuggestionBackground`） |
 | ローカルの証拠 | `src/services/ContextCollector.ts`（`collectComparisonEvidence`、`normalizeDiagnosticCode`） |
-| 配線 | `src/application/NavigatorController.ts`（`resolveComparison`、`askForGuidance*`、`handleAutomaticGuidance`、`completeComparison`、`acceptLearningSuggestion`、`dismissLearningSuggestion`）、`RequestPlanCoordinator.ts`（送信予定のプレビュー） |
-| プロンプト・送信予定 | `src/services/PromptBuilder.ts`、`src/services/RequestPlanTransmission.ts` |
+| 配線 | `src/application/NavigatorController.ts`（`resolveComparison`、`askForGuidance*`、`handleAutomaticGuidance`、`completeComparison`、`acceptLearningSuggestion`、`dismissLearningSuggestion`） |
+| プロンプト・送信計画 | `src/services/PromptBuilder.ts`、`src/services/RequestPlanTransmission.ts` |
 | スキル | `src/shared/skills.ts`（`/compare`） |
 | UI・メッセージ | `LearningProfileSettings.tsx`、`SettingsSelect.tsx`、`SettingTitle.tsx`、`LearningSuggestionChip.tsx`、`s06-settings.tsx`、`s04-conversation.tsx`、`src/shared/messages.ts`、`src/views/NavigatorViewProvider.ts` |
 | テスト | `test/ComparisonPolicy.test.ts`（設計書の C1〜C24 と動作表の全セル）、`test/LearningProfile.test.ts`、`test/ComparisonEval.test.ts`（評価の判定） |

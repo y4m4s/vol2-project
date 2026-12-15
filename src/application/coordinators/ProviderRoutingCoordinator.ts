@@ -103,7 +103,7 @@ export class ProviderRoutingCoordinator {
     const oneShot = stream ? this.once.get(stream) : undefined;
     if (routing.mode === "manual" && !oneShot && !preference?.providerId) {
       if (referenceLocalOnly && !conversationDestination(this.connection.getConnectedModel()).verifiedLocal) {
-        return { ok: false, taskProfile, reason: "ローカル限定の参照資料を使った会話です。ローカルLLMへ接続するか、新しい会話で相談してください。" };
+        return { ok: false, taskProfile, reason: "ローカル限定の参照資料、または外部送信の許可を取り消した参照資料を使った会話です。このPC上のローカルLLMへ接続するか、新しい会話で相談してください。" };
       }
       const connected = this.connection.getState() === "connected";
       const currentProviderId = this.connection.getProviderId?.();

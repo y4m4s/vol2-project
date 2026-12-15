@@ -55,7 +55,6 @@ export type WebviewToExtension =
   | { type: "setOrcaRouterApiKey"; apiKey: string }
   | { type: "deleteOrcaRouterApiKey" }
   | { type: "refreshOrcaRouterModels" }
-  | { type: "refreshRequestPlan"; userPrompt?: string; additionalContext?: string }
   | { type: "openReferencedFile"; path: string; line?: number }
   | { type: "resetSettings" }
   | { type: "searchKnowledge"; query: string }
@@ -145,9 +144,6 @@ export function parseWebviewMessage(value: unknown): WebviewToExtension | undefi
       return value.providerId === undefined || ["copilot", "orcaRouter", "ollama", "lmStudio"].includes(String(value.providerId)) ? value as WebviewToExtension : undefined;
     case "refreshOllamaModels":
       return isBoundedString(value.baseUrl, 1, 2000) ? value as WebviewToExtension : undefined;
-    case "refreshRequestPlan":
-      return isOptionalBoundedString(value.userPrompt, 20_000) && isOptionalBoundedString(value.additionalContext, 10_000)
-        ? value as WebviewToExtension : undefined;
     case "connect":
       return value.providerId === undefined || value.providerId === "ollama" || value.providerId === "copilot" || value.providerId === "lmStudio" || value.providerId === "orcaRouter"
         ? value as WebviewToExtension : undefined;

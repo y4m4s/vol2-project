@@ -1,8 +1,8 @@
-import { assertConversationDestination, conversationDestination, isLocalOnlyConversationEntry } from "../../shared/conversationTransmission";
+import { assertConversationDestination, conversationDestination, hasLocalOnlyReference, isLocalOnlyConversationEntry } from "../../shared/conversationTransmission";
 import { AdviceService } from "../../services/AdviceService";
 import { ConnectionService } from "../../services/ConnectionService";
 import { ConversationStore } from "../../services/ConversationStore";
-import { KnowledgeStore } from "../../services/KnowledgeStore";
+import { KnowledgeStore, type KnowledgeRecord } from "../../services/KnowledgeStore";
 import {
   ConversationEntry,
   GuidanceContext,
@@ -13,9 +13,14 @@ import {
 
 export interface KnowledgeCoordinatorHost {
   getState(): NavigatorSessionState;
+  prepareHistory(entries: ConversationEntry[], streamId?: string): Promise<ConversationEntry[]>;
+  /** 記録に残す送信区分を付けた履歴。取り消しの記録を読めないだけの制限を含めない。 */
+  getConfirmedHistory(entries: ConversationEntry[], streamId?: string): ConversationEntry[];
   patchSession(partial: Partial<NavigatorSessionState>): void;
   getCurrentModelLabel(): string | undefined;
   getGuidanceContext(entryId: string): GuidanceContext | undefined;
+  /** 添付資料の送信許可による利用範囲の制限 */
+  getReferenceRestriction?(record: KnowledgeRecord): KnowledgeDetailViewData["referenceRestriction"];
 }
 
 export class KnowledgeCoordinator {
@@ -49,6 +54,7 @@ export class KnowledgeCoordinator {
       : undefined;
     return {
       localOnly: selected.localOnly,
+      referenceRestriction: this.host.getReferenceRestriction?.(selected),
       id: selected.id,
       title: selected.title,
       summary: selected.summary,
@@ -106,31 +112,32 @@ export class KnowledgeCoordinator {
       return;
     }
 
-    if (state.conversationHistory.some(entry => entry.requestPlan?.referenceLocalOnly)) {
-      this.host.patchSession({ statusMessage: { kind: "warning", text: "ローカル限定の参照資料を含む会話は、共通ナレッジへ保存できません。" } });
-      return;
-    }
     if (!source) {
       this.host.patchSession({ statusMessage: { kind: "warning", text: "保存できるアドバイスがまだありません。" } });
       return;
     }
 
-    const conversation = buildConversationWindow(state, source);
-    if (conversation.some(entry => entry.transmissionClass === "excluded")) {
-      this.host.patchSession({ statusMessage: { kind: "warning", text: "除外された会話を含むため、ナレッジ化を中止しました。" } });
-      return;
-    }
-    try { assertConversationDestination(conversation, conversationDestination(this.connectionService.getConnectedModel())); }
-    catch (error) {
-      this.host.patchSession({ statusMessage: { kind: "warning", text: (error as Error).message } });
-      return;
-    }
     this.host.patchSession({
       requestState: "saving_knowledge",
       statusMessage: { kind: "info", text: "接続中の AI でアドバイスをナレッジ用に整理しています..." }
     });
     try {
+      const history = await this.host.prepareHistory(state.conversationHistory, state.activeConversationStreamId);
+      const conversation = buildConversationWindow(history, source);
+      if (conversation.some(entry => entry.transmissionClass === "excluded")) {
+        this.host.patchSession({ statusMessage: { kind: "warning", text: "除外された会話を含むため、ナレッジ化を中止しました。" } });
+        return;
+      }
+      // 古い発言の資料も後の回答へ引き継がれる。
+      const isSendableLocalReference = (entry: ConversationEntry) => entry.transmissionClass !== "excluded" && hasLocalOnlyReference(entry);
+      const localReferences = history.filter(isSendableLocalReference);
+      const confirmedReferences = this.host.getConfirmedHistory(state.conversationHistory, state.activeConversationStreamId).filter(isSendableLocalReference);
       const model = this.connectionService.getConnectedModel();
+      try { assertConversationDestination([...conversation, ...localReferences], conversationDestination(model)); }
+      catch (error) {
+        this.host.patchSession({ statusMessage: { kind: "warning", text: (error as Error).message } });
+        return;
+      }
       const modelLabel = this.host.getCurrentModelLabel();
       const draftResult = await this.adviceService.createKnowledgeDraft({
         source: { ...source, context: this.host.getGuidanceContext(source.id) },
@@ -153,6 +160,7 @@ export class KnowledgeCoordinator {
         body: draftResult.draft.body,
         sourceAdviceId: source.id,
         localOnly: conversation.some(isLocalOnlyConversationEntry),
+        referenceLocalOnly: confirmedReferences.length > 0,
         referenceSourceIds: [...new Set(state.conversationHistory.flatMap(entry =>
           entry.requestPlan?.referenceSourceIds ?? entry.requestPlan?.referenceDocuments?.map(doc => doc.sourceId) ?? []))],
         providerId: model?.providerId,
@@ -226,8 +234,8 @@ function findLatestAssistant(history: ConversationEntry[]): ConversationEntry | 
   return [...history].reverse().find((entry) => entry.role === "assistant");
 }
 
-function buildConversationWindow(state: NavigatorSessionState, source: ConversationEntry): ConversationEntry[] {
-  const sourceIndex = state.conversationHistory.findIndex((entry) => entry.id === source.id);
+function buildConversationWindow(history: ConversationEntry[], source: ConversationEntry): ConversationEntry[] {
+  const sourceIndex = history.findIndex((entry) => entry.id === source.id);
   if (sourceIndex < 0) return [source];
-  return state.conversationHistory.slice(Math.max(0, sourceIndex - 4), Math.min(state.conversationHistory.length, sourceIndex + 3));
+  return history.slice(Math.max(0, sourceIndex - 4), sourceIndex + 3);
 }
