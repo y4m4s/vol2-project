@@ -1,5 +1,6 @@
 import type { ReferenceContextView, ReferenceExcerpt, ReferenceProvenance } from "./referenceContext";
 import type { LearningProfile } from "./learningProfile";
+import type { HintProgress } from "./hintSession";
 
 export type ConnectionState =
   | "disconnected"
@@ -421,6 +422,8 @@ export interface ConversationEntry {
   tokenUsage?: TokenUsage;
   responseMetadata?: ProviderResponseMetadata;
   feedback?: FeedbackRating;
+  /** /hint の段階（docs/23-staged-hints.md） */
+  hint?: HintProgress;
 }
 
 export interface ConversationStreamListItem {
@@ -553,6 +556,8 @@ export interface NavigatorViewModel {
   /** 回答の後に出す比較の提案（suggest モード）。提案元の文書を開いているときだけ設定される */
   /** kind が "consultation" のときは、つまずいたときの相談の提案（比較ではない） */
   learningSuggestion?: { id: string; label: string; canDismissConcept?: boolean; kind?: "comparison" | "consultation" };
+  /** 段階的ヒントを始める前に、予想を書く欄。ここではまだAIを呼んでいない */
+  hintDraft?: { id: string; question?: string; prediction?: string };
   knowledgeItems: KnowledgeListItem[];
   selectedKnowledge?: KnowledgeDetailViewData;
   savedKnowledgeSourceIds: string[];

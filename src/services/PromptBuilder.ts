@@ -9,6 +9,7 @@ import {
   SlashCommandScope,
   FeedbackTendencySummary
 } from "../shared/types";
+import { HINT_STAGE_COUNT, HINT_PREDICTION_REMINDER, HINT_STAGE_REMINDERS, type HintPromptInput, type HintStage } from "../shared/hintSession";
 import { getSkill } from "../shared/skills";
 import { AiInputLimitError } from "./AiRequestPolicy";
 import { DEFAULT_MODEL_PROFILE } from "./ModelProfile";
@@ -19,7 +20,7 @@ import { isExplicitComparison } from "./GuidanceResponsePolicy";
 import type { LearnerBackground } from "./ComparisonPolicy";
 import { PROFICIENCY_LABELS } from "../shared/learningProfile";
 
-export const GUIDANCE_POLICY_REVISION = "2026-12-03-comparison-habit-v10";
+export const GUIDANCE_POLICY_REVISION = "2026-12-17-staged-hints-v11";
 
 /**
  * 助言リクエストのプロンプト組み立てを担う純粋ロジック。
@@ -44,6 +45,8 @@ export interface GuidancePromptInput {
   feedbackTendency?: FeedbackTendencySummary;
   /** 比較に使う既知の言語（1つだけ）。明示的な比較要求のときだけ渡す（ComparisonPolicy） */
   learnerBackground?: LearnerBackground;
+  /** /hint の段階と、ヒントを見る前に書いた予想 */
+  hint?: HintPromptInput;
   modelProfile?: ModelProfile;
 }
 
@@ -100,14 +103,15 @@ export function buildGuidancePrompt(input: GuidancePromptInput, onBlock?: (categ
       : "Your default goal is to help the user think and move forward on their own.",
     "",
     ...buildGuidanceBlock(kind, assistanceDepth, modelProfile, delimiters, slashCommand, slashCommandScope,
-      Boolean(context.additionalContext?.trim()), isExplicitComparison(input)),
+      Boolean(context.additionalContext?.trim()), isExplicitComparison(input), slashCommand === "hint" ? input.hint?.stage ?? 1 : undefined),
     ...(modelProfile.languageReference ? [languageReference(context.activeFileLanguage,
       context.selectedText ?? context.activeFileExcerpt ?? "", userPrompt)] : [])
   ].join("\n");
   const automaticDecision = kind === "always" && context.additionalContext?.trim()
     ? '\n\n## Automatic decision\n追加コンテキストから要求される出力を読み取り、現在のコードが実際に出力する内容と照合してください。個数・配置・改行・空白・順序を区別し、どの配置が必要かを決めつけないでください。Pythonのprintは既定で各呼び出しの末尾に改行しますが、最後の改行だけで表示内容が複数行になるとは判断しないでください。値の作成と出力処理も区別してください。要件を満たし、別の具体的なリスクや明確な解説意図もなければ {"kind":"no_advice","focus":"none"} だけを返してください。不一致がある場合は、観測できる現在の挙動と要件との差を述べ、その差を解消するための着目点を短く伝えてください。特定の回答文や実装方法を当てはめず、この入力の事実だけを使ってください。変更後の式・引数値・完成コードは提示しないでください。'
     : "";
-  const question = automaticDecision + (userPrompt?.trim() ? "\n\n## User's question\n" + userPrompt.trim() : "");
+  const questionText = [userPrompt?.trim(), ...(input.hint ? hintQuestionLines(input.hint) : [])].filter(Boolean).join("\n\n");
+  const question = automaticDecision + (questionText ? "\n\n## User's question\n" + questionText : "");
   const contextStart = "\n\n" + delimiters.contextStart.join("\n") + "\n";
   const contextEnd = "\n" + delimiters.contextEnd.join("\n");
   const memory = kind !== "always" && input.conversationMemory
@@ -264,6 +268,14 @@ export function buildGuidancePrompt(input: GuidancePromptInput, onBlock?: (categ
   return system + contextStart + contextBlocks.join("") + referenceBlocks.join("") + contextEnd + additional + tail.join("") + question;
 }
 
+/** 予想と、いま求めている段階。質問と同じ扱いにし、入力予算で切り落とさない。 */
+function hintQuestionLines(hint: HintPromptInput): string[] {
+  return [
+    ...(hint.prediction ? ["User's own prediction, written before seeing any hint:\n" + hint.prediction] : []),
+    HINT_STAGE_REMINDERS[hint.stage] + (hint.stage === 1 && hint.prediction ? HINT_PREDICTION_REMINDER : "")
+  ];
+}
+
 function buildLearnerBackgroundBlock(
   background: LearnerBackground,
   neutralize: (value: string) => string
@@ -314,10 +326,11 @@ function buildGuidanceBlock(
   slashCommand?: SlashCommand,
   slashCommandScope?: SlashCommandScope,
   hasAdditionalContext = false,
-  explicitComparison = false
+  explicitComparison = false,
+  hintStage?: HintStage
 ): string[] {
   const slashCommandLabel = slashCommand
-    ? `/${slashCommand}${slashCommandScope === "deep" ? " deep" : ""}`
+    ? `/${slashCommand}${slashCommandScope === "deep" ? " deep" : ""}${hintStage ? ` (stage ${hintStage} of ${HINT_STAGE_COUNT})` : ""}`
     : "none";
   const lines = [
     "## Guidance",
@@ -352,6 +365,11 @@ function buildGuidanceBlock(
     explicitComparison
       // 比較の説明は、2つの言語の短い断片を並べることがある（GuidanceResponsePolicy の上限と揃える）。
       ? "- At most two short code examples are allowed, one per compared language, each in its own fenced block of at most 20 lines; no complete solution unless requested."
+      : hintStage
+      // 段階的ヒントは、コードを頼まれても完成形を出さない（GuidanceResponsePolicy の上限と揃える）。
+      ? hintStage === 3
+        ? "- One short fenced code example on a different subject is allowed; never output the user's own code in a fixed form, even if the user asks for code."
+        : "- Do not output any fenced code block in this hint stage, even if the user asks for code. Short inline identifiers are fine."
       : kind === "always" || slashCommand !== undefined
       ? "- Do not output implementation code unless the user explicitly asks for code. Mermaid diagrams are allowed for /flow."
       : "- One short code example is allowed; no complete solution unless requested. Mermaid is allowed for /flow.",
@@ -370,7 +388,7 @@ function buildGuidanceBlock(
   ];
 
   if (slashCommand) {
-    lines.push("- Slash command instruction:", getSlashCommandInstruction(slashCommand, assistanceDepth, slashCommandScope));
+    lines.push("- Slash command instruction:", getSlashCommandInstruction(slashCommand, assistanceDepth, slashCommandScope, hintStage));
   }
 
   return lines;
@@ -462,10 +480,11 @@ function getAutomaticTaskInstruction(): string {
 export function getSlashCommandInstruction(
   command: SlashCommand,
   depth: AssistanceDepth,
-  scope?: SlashCommandScope
+  scope?: SlashCommandScope,
+  hintStage?: HintStage
 ): string {
   // ②: 指示本体はレジストリ（skills.ts）から取得し、選択時のみ注入する。
-  return getSkill(command).buildInstruction(depth, scope);
+  return getSkill(command).buildInstruction(depth, scope, hintStage);
 }
 
 export function formatReferencedFileReason(reason: ReferencedFileReason): string {

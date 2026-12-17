@@ -1174,6 +1174,8 @@ body.vscode-high-contrast .provider-logo-theme-pair .provider-logo-theme-white {
 .reference-source-manager .reference-attachment-remove:hover:not(:disabled) { background: var(--vscode-toolbar-hoverBackground); color: var(--vscode-foreground); }
 .reference-source-heading:last-child { margin: 8px 0 0; }
 .project-references { border-top: 0; padding-top: 0; }
+/* 狭いサイドバーでは、見出しを折り返して状態の表示と重ねない。 */
+.project-references > .reference-source-row .reference-source-name span { white-space: normal; }
 .project-reference-location { margin-top: 8px; }
 .reference-source-manager button:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
 

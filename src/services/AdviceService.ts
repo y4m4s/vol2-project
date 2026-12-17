@@ -32,6 +32,7 @@ import {
 } from "./GuidanceResponsePolicy";
 import { buildGuidancePromptMessages, formatReferencedFileReason, GUIDANCE_POLICY_REVISION } from "./PromptBuilder";
 import type { LearnerBackground } from "./ComparisonPolicy";
+import type { HintPromptInput } from "../shared/hintSession";
 import type { KnowledgeRecord } from "./KnowledgeStore";
 import type { UsageMeter } from "./UsageMeter";
 import { waitWithFallback } from "./BoundedWait";
@@ -89,6 +90,7 @@ export interface GuidanceRequestInput {
   knowledgeItems?: KnowledgeRecord[];
   feedbackTendency?: FeedbackTendencySummary;
   learnerBackground?: LearnerBackground;
+  hint?: HintPromptInput;
 }
 
 export interface KnowledgeDraft {

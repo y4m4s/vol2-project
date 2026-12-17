@@ -43,13 +43,14 @@ export class RequestPlanCoordinator {
     return { ...prepared, ...result };
   }
 
-  public async openReferencedFile(displayPath: string, line?: number): Promise<void> {
+  /** 開けたかどうかを返す。開けないときは理由を表示する。 */
+  public async openReferencedFile(displayPath: string, line?: number): Promise<boolean> {
     const resolvedPath = resolveWorkspaceDisplayPath(displayPath, this.getWorkspaceRoots());
     if (!resolvedPath) {
       this.host.patchSession({
         statusMessage: { kind: "warning", text: "ワークスペース内の参照ファイルとして開けませんでした。" }
       });
-      return;
+      return false;
     }
 
     try {
@@ -60,10 +61,12 @@ export class RequestPlanCoordinator {
         editor.selection = new vscode.Selection(position, position);
         editor.revealRange(new vscode.Range(position, position), vscode.TextEditorRevealType.InCenterIfOutsideViewport);
       }
+      return true;
     } catch {
       this.host.patchSession({
         statusMessage: { kind: "warning", text: "参照ファイルが移動または削除されているため開けませんでした。" }
       });
+      return false;
     }
   }
 

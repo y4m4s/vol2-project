@@ -685,6 +685,64 @@
   font-size: 16px;
 }
 
+/* 段階的ヒント（/hint） */
+.hint-prompt {
+  margin-bottom: 8px;
+}
+
+.hint-prompt input {
+  flex: 1 1 160px;
+  min-width: 0;
+  min-height: 28px;
+  margin: 0;
+  padding: 3px 8px;
+  border: 1px solid var(--vscode-input-border, var(--vscode-panel-border));
+  border-radius: 7px;
+  color: var(--vscode-input-foreground);
+  background: var(--vscode-input-background);
+}
+
+.hint-prompt input::placeholder {
+  color: var(--vscode-input-placeholderForeground);
+}
+
+.hint-prompt-question {
+  flex: 1 0 100%;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--vscode-descriptionForeground);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hint-prompt button,
+.hint-actions button {
+  width: auto;
+  min-height: 28px;
+  margin: 0;
+  padding: 3px 10px;
+  border-radius: 7px;
+}
+
+.hint-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 0.92em;
+}
+
+.hint-actions.solved {
+  gap: 4px;
+  color: var(--vscode-descriptionForeground);
+}
+
+.hint-actions.solved .material-symbols-outlined {
+  font-size: 16px;
+  color: var(--vscode-textLink-foreground);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .learning-suggestion {
     animation: none;

@@ -18,6 +18,7 @@ import {
 import type { ConversationRoutingPreference, RoutingTaskPurpose } from "../shared/types";
 import { isSlashCommand } from "../shared/skills";
 import { parseAutomaticFocus } from "../shared/automaticGuidance";
+import { parseHintProgress } from "../shared/hintSession";
 import { databaseChangeMarker, openDatabaseWithBackup, writeFileAtomically } from "./AtomicFileStorage";
 import { SerialTaskQueue } from "./SerialTaskQueue";
 import { validateMemorySummary, type MemorySummaryItem } from "./ConversationMemory";
@@ -300,8 +301,8 @@ export class ConversationStore implements vscode.Disposable {
         normalizedEntries.forEach((entry, index) => {
           this.getDb().run(
             `INSERT INTO conversation_entries
-          (id, stream_id, entry_order, role, text, created_at, kind, based_on_json, mode, assistance_depth, slash_command, slash_command_scope, request_plan_json, token_usage_json, provider_id, model_id, model_label, response_metadata_json, feedback, automatic_focus, transmission_class, route_reason, routing_task_purpose)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          (id, stream_id, entry_order, role, text, created_at, kind, based_on_json, mode, assistance_depth, slash_command, slash_command_scope, request_plan_json, token_usage_json, provider_id, model_id, model_label, response_metadata_json, feedback, automatic_focus, transmission_class, route_reason, routing_task_purpose, hint_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            stream_id = excluded.stream_id,
            entry_order = excluded.entry_order,
@@ -324,7 +325,8 @@ export class ConversationStore implements vscode.Disposable {
            automatic_focus = excluded.automatic_focus,
            transmission_class = excluded.transmission_class,
            route_reason = excluded.route_reason,
-           routing_task_purpose = excluded.routing_task_purpose`,
+           routing_task_purpose = excluded.routing_task_purpose,
+           hint_json = excluded.hint_json`,
             this.toEntryParams(nextRecord.id, index, entry)
           );
         });
@@ -540,6 +542,7 @@ export class ConversationStore implements vscode.Disposable {
     this.ensureColumn("conversation_entries", "transmission_class", "TEXT");
     this.ensureColumn("conversation_entries", "route_reason", "TEXT");
     this.ensureColumn("conversation_entries", "routing_task_purpose", "TEXT");
+    this.ensureColumn("conversation_entries", "hint_json", "TEXT");
     this.getDb().run(`CREATE TABLE IF NOT EXISTS conversation_memories (stream_id TEXT PRIMARY KEY, memory_json TEXT NOT NULL);
       CREATE TRIGGER IF NOT EXISTS delete_conversation_memory AFTER DELETE ON conversation_streams
       BEGIN DELETE FROM conversation_memories WHERE stream_id = OLD.id; END;`);
@@ -603,7 +606,7 @@ export class ConversationStore implements vscode.Disposable {
 
   private selectEntries(streamId: string): ConversationEntry[] {
     const stmt = this.getDb().prepare(
-      `SELECT id, role, text, created_at, kind, based_on_json, mode, assistance_depth, slash_command, slash_command_scope, request_plan_json, token_usage_json, provider_id, model_id, model_label, response_metadata_json, feedback, automatic_focus, transmission_class, route_reason, routing_task_purpose
+      `SELECT id, role, text, created_at, kind, based_on_json, mode, assistance_depth, slash_command, slash_command_scope, request_plan_json, token_usage_json, provider_id, model_id, model_label, response_metadata_json, feedback, automatic_focus, transmission_class, route_reason, routing_task_purpose, hint_json
          FROM conversation_entries
         WHERE stream_id = ?
         ORDER BY entry_order ASC`
@@ -722,7 +725,8 @@ export class ConversationStore implements vscode.Disposable {
       modelId: this.normalizeOptionalText(row.model_id, MAX_MODEL_FIELD_LENGTH),
       modelLabel: this.normalizeOptionalText(row.model_label, MAX_MODEL_FIELD_LENGTH),
       responseMetadata: this.parseJson<ProviderResponseMetadata>(row.response_metadata_json),
-      feedback: this.parseFeedbackRating(row.feedback)
+      feedback: this.parseFeedbackRating(row.feedback),
+      hint: parseHintProgress(this.parseJson<unknown>(row.hint_json))
     };
   }
 
@@ -750,7 +754,8 @@ export class ConversationStore implements vscode.Disposable {
       entry.kind === "always" ? parseAutomaticFocus(entry.focus) ?? null : null,
       entry.transmissionClass ?? null,
       entry.routeReason ?? null,
-      entry.routingTaskPurpose ?? null
+      entry.routingTaskPurpose ?? null,
+      entry.hint ? JSON.stringify(entry.hint) : null
     ];
   }
 

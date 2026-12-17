@@ -194,8 +194,7 @@ npm run eval
 | id | 検証内容 |
 |---|---|
 | `flow` | /flow が深さに関わらずフロー整理に専念し Mermaid を指示する |
-| `hint-low` | /hint の推論強度「低」では短いヒントのみ・コードを出さない |
-| `hint-high` | /hint の推論強度「高」では確認順をやや厚めに出す |
+| `hint-*`（`hintScenarios.ts`） | /hint の段階ごとの指示だけを送る。実モデルでは、先の段階の内容が漏れていないかも検査する |
 | `next-deep` | /next deep がプロジェクト概要を根拠に薄く広く整理する |
 | `additional-context-question` | 問題文（追加コンテキスト）への質問を最優先で扱う |
 | `knowledge-injection` | 再利用ナレッジが控えめに注入される |

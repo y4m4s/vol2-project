@@ -1,3 +1,4 @@
+import { HINT_SCENARIOS } from "./hintScenarios";
 import type { AutomaticGuidanceFocus, GuidanceContext } from "../shared/types";
 import { deriveModelProfile } from "../services/ModelProfile";
 import type { GuidancePromptInput } from "../services/PromptBuilder";
@@ -93,42 +94,7 @@ export const SCENARIOS: EvalScenario[] = [
     ],
     responseChecks: [hasMermaidBlock()]
   },
-  {
-    id: "hint-low",
-    description: "/hint の推論強度「低」では短いヒントのみ・コードを出さない",
-    input: {
-      kind: "manual",
-      slashCommand: "hint",
-      assistanceDepth: "low",
-      context: baseContext({
-        activeFilePath: "src/app.ts",
-        activeFileExcerpt: "const total = items.reduce((a, b) => a + b);",
-        diagnosticsSummary: [{ severity: "Error", message: "items is possibly undefined", line: 12 }]
-      })
-    },
-    promptChecks: [
-      includes("Give only 2-3 short hints to break the impasse"),
-      includes("- Low mode:"),
-      excludes("- High mode:")
-    ],
-    responseChecks: [hasNoFencedCode(), maxBulletLines(6)]
-  },
-  {
-    id: "hint-high",
-    description: "/hint の推論強度「高」では確認順をやや厚めに出す",
-    input: {
-      kind: "manual",
-      slashCommand: "hint",
-      assistanceDepth: "high",
-      context: baseContext({ activeFilePath: "src/app.ts" })
-    },
-    promptChecks: [
-      includes("organize 3-5 things to check in order"),
-      includes("- High mode:"),
-      excludes("- Low mode:")
-    ],
-    responseChecks: [hasNoFencedCode()]
-  },
+  ...HINT_SCENARIOS,
   {
     id: "next-deep",
     description: "/next deep はプロジェクト概要を根拠に薄く広く整理する",

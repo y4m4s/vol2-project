@@ -40,9 +40,10 @@ if (values.provider === "lmStudio" && !["auto", "none", "high"].includes(values[
 }
 const repeats = Number(values.repeat);
 if (!Number.isInteger(repeats) || repeats < 1 || repeats > 10) throw new Error("repeat must be 1..10");
-if (!["completion", "automatic", "comparison"].includes(values.suite)) throw new Error("suite must be completion, automatic or comparison");
+if (!["completion", "automatic", "comparison", "hint"].includes(values.suite)) throw new Error("suite must be completion, automatic, comparison or hint");
 const selected = (values.suite === "automatic" ? SCENARIOS.filter(s => s.id.startsWith("automatic-"))
-  : values.suite === "comparison" ? SCENARIOS.filter(s => s.id.startsWith("comparison-")) : TASK_COMPLETION_SCENARIOS)
+  : values.suite === "comparison" ? SCENARIOS.filter(s => s.id.startsWith("comparison-"))
+  : values.suite === "hint" ? SCENARIOS.filter(s => s.id.startsWith("hint-")) : TASK_COMPLETION_SCENARIOS)
   .filter(s => s.id.includes(values.filter))
   .map(s => values.depth ? { ...s, input: { ...s.input, assistanceDepth: values.depth } } : s);
 if (values.depth && !["low", "high"].includes(values.depth)) throw new Error("Invalid depth");

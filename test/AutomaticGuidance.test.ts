@@ -55,6 +55,10 @@ interface Options { kind: "always"; prepared: PreparedGuidanceRequest; assistanc
 const readablePermissions = { refresh: async () => {}, isReferenceSourceRevoked: () => false };
 interface Driver {
   acceptLearningSuggestion(id: string): Promise<void>;
+  startHint(id: string, prediction?: string): Promise<void>;
+  cancelHint(id: string): void;
+  continueHint(entryId: string): Promise<void>;
+  solveHint(entryId: string): Promise<void>;
   cancelGuidanceRequest(): void;
   manageReferenceContext(action: ReferenceAction): Promise<void>;
   askForGuidanceWithCurrentContext(userPrompt: string, additionalContext?: string): Promise<void>;
@@ -1584,7 +1588,9 @@ test("Phase 3b: manual はローカルの提案だけを表示し、クリック
   const l = attachLearningSupport(h, "manual"); t.after(l.dispose);
   l.support.update([l.topic], [l.key]); assert.equal(sent.length, 0); assert.ok(l.suggestion());
   await h.driver.acceptLearningSuggestion(l.suggestion()!.id);
-  assert.equal(sent.length, 1); assert.equal(sent[0].learnerBackground, undefined); assert.equal(h.state.screen, "conversation");
+  assert.equal(sent.length, 0, "予想を書く欄を開くだけで、まだ生成しない");
+  await h.driver.startHint(hintDraft(h)!.id);
+  assert.equal(sent.length, 1); assert.deepEqual(sent[0].hint, { stage: 1, prediction: undefined }); assert.equal(sent[0].learnerBackground, undefined); assert.equal(h.state.screen, "conversation");
 });
 
 for (const mode of ["manual", "always"] as const) {
@@ -1597,7 +1603,7 @@ for (const mode of ["manual", "always"] as const) {
       });
       learning = attachLearningSupport(h, mode); t.after(learning.dispose);
       learning.support.update([learning.topic], [learning.key]);
-      if (mode === "manual") await h.driver.acceptLearningSuggestion(learning.suggestion()!.id);
+      if (mode === "manual") await consultStuck(h, learning.suggestion()!.id);
       else await h.driver.handleAutomaticGuidance({ signals: [{ reason: "stuck_reevaluation", topicKey: learning.key, occurredAt: Date.now() }], idleDurationMs: 100000 });
       assert.deepEqual(h.state.conversationHistory.filter(entry => entry.role === "assistant").map(entry => entry.text), ["エラーの確認ポイント"]);
       assert.equal(learning.completions.at(-1)?.outcome, "advice");
@@ -1615,7 +1621,7 @@ for (const mode of ["manual", "always"] as const) {
       });
       learning = attachLearningSupport(h, mode); t.after(learning.dispose);
       learning.support.update([learning.topic], [learning.key]);
-      if (mode === "manual") await h.driver.acceptLearningSuggestion(learning.suggestion()!.id);
+      if (mode === "manual") await consultStuck(h, learning.suggestion()!.id);
       else await h.driver.handleAutomaticGuidance({ signals: [{ reason: "stuck_reevaluation", topicKey: learning.key, occurredAt: Date.now() }], idleDurationMs: 100000 });
       assert.equal(h.state.conversationHistory.filter(entry => entry.role === "assistant").length, 0);
       assert.equal(learning.completions.at(-1)?.outcome, "stale");
@@ -1633,7 +1639,7 @@ test("Phase 3b: manual の相談を送信前に取りやめたら、質問を会
     h.editCode("const y = 3;");
     return { kind: "manual", userPrompt: question, assistanceDepth: "standard" };
   } });
-  await h.driver.acceptLearningSuggestion(learning.suggestion()!.id);
+  await consultStuck(h, learning.suggestion()!.id);
   assert.equal(sent, 0);
   assert.equal(h.state.conversationHistory.length, 0);
   assert.equal(h.state.screen, "main");
@@ -1645,7 +1651,7 @@ test("Phase 3b: manual の回答を生成後に破棄したら、質問も取り
   const h = await lifecycleHarness(async () => { h.editCode("const x = 2;"); return { ok: true, text: "古い回答", focus: "review" }; });
   const learning = attachLearningSupport(h, "manual"); t.after(learning.dispose);
   learning.support.update([learning.topic], [learning.key]);
-  await h.driver.acceptLearningSuggestion(learning.suggestion()!.id);
+  await consultStuck(h, learning.suggestion()!.id);
   assert.equal(h.state.conversationHistory.length, 0);
   assert.equal(h.state.screen, "main");
   assert.match(h.state.statusMessage?.text ?? "", /回答を表示しませんでした/);
@@ -1899,3 +1905,104 @@ test("起動時に旧ナレッジの出典を補完できなかった間は、�
   driver.knowledgeBackfillPending = false;
   assert.deepEqual(driver.findReusableKnowledge({}).map(item => (item as { id: string }).id), ["old", "new"]);
 });
+
+const hintDraft = (h: Awaited<ReturnType<typeof lifecycleHarness>>) =>
+  (h.driver as unknown as { hintDraft?: { id: string; question?: string; prediction?: string } }).hintDraft;
+const assistants = (h: Awaited<ReturnType<typeof lifecycleHarness>>) => h.state.conversationHistory.filter(entry => entry.role === "assistant");
+
+test("段階的ヒント: 予想を書く欄を開くまではAIを呼ばず、続きは最初の質問と予想を引き継ぐ", async t => {
+  const sent: GuidanceRequestInput[] = [];
+  const h = await lifecycleHarness(async input => { sent.push(input); return { ok: true, text: `ヒント${sent.length}` }; });
+  t.after(h.dispose);
+  Object.assign(h.driver, { feedbackStore: { getTendencySummary: () => undefined } });
+  await h.driver.askForGuidanceWithCurrentContext("/hint なぜ空になる？");
+  assert.equal(sent.length, 0); assert.equal(h.state.conversationHistory.length, 0);
+  assert.equal(h.scheduler.isComposerActive(), true, "予想を書いている間は自動助言を待たせる");
+  await h.driver.startHint(hintDraft(h)!.id, " x が空 ");
+  assert.equal(hintDraft(h), undefined); assert.equal(h.scheduler.isComposerActive(), false);
+  assert.deepEqual([sent[0].slashCommand, sent[0].userPrompt, sent[0].hint], ["hint", "なぜ空になる？", { stage: 1, prediction: "x が空" }]);
+  assert.equal(h.state.conversationHistory[0].text, "なぜ空になる？\n\n予想: x が空");
+
+  await h.driver.continueHint("unknown"); assert.equal(sent.length, 1);
+  await h.driver.continueHint(assistants(h).at(-1)!.id);
+  await h.driver.continueHint(assistants(h).at(-1)!.id);
+  assert.deepEqual(sent.map(input => input.hint?.stage), [1, 2, 3]);
+  assert.ok(sent.every(input => input.userPrompt === "なぜ空になる？" && input.hint?.prediction === "x が空"));
+  await h.driver.continueHint(assistants(h).at(-1)!.id);
+  assert.equal(sent.length, 3, "段階3の次はない");
+  assert.equal(new Set(assistants(h).map(entry => entry.hint?.sessionId)).size, 1);
+
+  await h.driver.solveHint(assistants(h).at(-1)!.id);
+  const saved = h.store.get(h.state.activeConversationStreamId!)!.entries;
+  assert.deepEqual(saved.filter(entry => entry.role === "assistant").map(entry => [entry.hint?.stage, entry.hint?.solved]), [[1, undefined], [2, undefined], [3, true]]);
+  assert.equal(saved.at(-1)!.hint?.question, "なぜ空になる？");
+});
+
+test("段階的ヒント: 会話を開き直しても続きから使え、別のファイルを開いていたら元のファイルに戻す", async t => {
+  const sent: GuidanceRequestInput[] = [];
+  const h = await lifecycleHarness(async input => { sent.push(input); return { ok: true, text: "ヒント" }; });
+  t.after(h.dispose);
+  Object.assign(h.driver, { feedbackStore: { getTendencySummary: () => undefined } });
+  h.state.contextPreview = { activeFilePath: "app.ts", diagnosticsSummary: [] };
+  await h.driver.askForGuidanceWithCurrentContext("/hint");
+  await h.driver.startHint(hintDraft(h)!.id);
+  const stream = h.state.activeConversationStreamId!;
+  await h.driver.selectConversationStream((await h.store.createStream()).id);
+  await h.driver.selectConversationStream(stream);
+  const opened: string[] = [];
+  let found = false;
+  const collector = (h.driver as unknown as { contextCollector: { collectPreview(): unknown } }).contextCollector;
+  collector.collectPreview = () => ({ activeFilePath: "other.ts", diagnosticsSummary: [] });
+  const coordinator = (h.driver as unknown as { requestPlanCoordinator: object }).requestPlanCoordinator;
+  Object.assign(coordinator, { openReferencedFile: async (path: string) => { opened.push(path); return found; } });
+  await h.driver.continueHint(assistants(h).at(-1)!.id);
+  assert.equal(sent.length, 1, "元のファイルを開けなければ、別のファイルでは続けない");
+  found = true;
+  await h.driver.continueHint(assistants(h).at(-1)!.id);
+  assert.deepEqual(opened, ["app.ts", "app.ts"]);
+  assert.equal(sent.at(-1)?.hint?.stage, 2);
+});
+
+test("段階的ヒント: 生成に失敗したら予想を残し、やめるか別の質問をしたら欄を閉じる", async t => {
+  let fail = true, requests = 0;
+  const h = await lifecycleHarness(async () => {
+    requests++;
+    return fail ? { ok: false, message: "接続できません", connectionState: "connected" } as unknown as GuidanceRequestResult : { ok: true, text: "回答" };
+  });
+  t.after(h.dispose);
+  Object.assign(h.driver, { feedbackStore: { getTendencySummary: () => undefined } });
+  await h.driver.askForGuidanceWithCurrentContext("/hint");
+  const id = hintDraft(h)!.id;
+  await h.driver.startHint(id, "予想");
+  assert.deepEqual([hintDraft(h)?.id, hintDraft(h)?.prediction], [id, "予想"]);
+  h.driver.cancelHint(id);
+  assert.equal(hintDraft(h), undefined);
+  await h.driver.startHint(id, "予想"); assert.equal(requests, 1, "閉じた欄からは送らない");
+  fail = false;
+  await h.driver.askForGuidanceWithCurrentContext("/hint");
+  await h.driver.askForGuidanceWithCurrentContext("普通の質問");
+  assert.equal(hintDraft(h), undefined); assert.equal(requests, 2);
+  assert.equal(assistants(h).at(-1)!.hint, undefined);
+});
+
+test("段階的ヒント: つまずきの相談は、予想中のスコアの減衰では止めず、解消していれば生成しない", async t => {
+  for (const solved of [false, true]) {
+    let requests = 0;
+    const h = await lifecycleHarness(async () => { requests++; return { ok: true, text: "ヒント" }; });
+    const l = attachLearningSupport(h, "manual"); t.after(l.dispose);
+    l.support.update([l.topic], [l.key]);
+    await h.driver.acceptLearningSuggestion(l.suggestion()!.id);
+    l.support.update(solved ? [] : [{ ...l.topic, state: "Watching", score: 3.5 }], [l.key]);
+    await h.driver.startHint(hintDraft(h)!.id);
+    assert.equal(requests, solved ? 0 : 1);
+    assert.equal(hintDraft(h), undefined);
+    assert.equal(l.completions.at(-1)?.outcome, solved ? "cancelled" : "advice");
+    if (solved) assert.match(h.state.statusMessage?.text ?? "", /ヒントを生成しませんでした/);
+  }
+});
+
+/** つまずきの相談チップから、予想を書かずに段階1のヒントまで進める。 */
+async function consultStuck(h: Awaited<ReturnType<typeof lifecycleHarness>>, suggestionId: string): Promise<void> {
+  await h.driver.acceptLearningSuggestion(suggestionId);
+  await h.driver.startHint(hintDraft(h)!.id);
+}

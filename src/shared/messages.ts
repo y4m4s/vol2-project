@@ -10,6 +10,7 @@ import type {
 import { BAD_FEEDBACK_REASONS, GOOD_FEEDBACK_REASONS } from "./feedback";
 import type { AutomaticRoutingSettings } from "./types";
 import type { ReferenceAction } from "./referenceContext";
+import { MAX_HINT_PREDICTION_CHARS } from "./hintSession";
 import { isLanguageFamilyId, MAX_DISMISSED_CONCEPTS, MAX_KNOWN_LANGUAGES, type LearningProfile } from "./learningProfile";
 
 export type WebviewToExtension =
@@ -62,6 +63,10 @@ export type WebviewToExtension =
   | { type: "setComposerActive"; active: boolean }
   | { type: "clearLearningHistory" }
   | { type: "saveLearningProfile"; profile: SaveLearningProfilePayload }
+  | { type: "startHint"; id: string; prediction?: string }
+  | { type: "cancelHint"; id: string }
+  | { type: "continueHint"; id: string }
+  | { type: "solveHint"; id: string }
   | { type: "acceptLearningSuggestion"; id: string }
   | { type: "dismissLearningSuggestion"; id: string; scope: "once" | "concept" };
 
@@ -183,6 +188,12 @@ export function parseWebviewMessage(value: unknown): WebviewToExtension | undefi
         ? value as WebviewToExtension : undefined;
     case "saveSettings":
       return isSaveSettingsPayload(value.payload) ? value as WebviewToExtension : undefined;
+    case "startHint":
+      return isBoundedString(value.id, 1, 200) && isOptionalBoundedString(value.prediction, MAX_HINT_PREDICTION_CHARS)
+        ? value as WebviewToExtension : undefined;
+    case "cancelHint":
+    case "continueHint":
+    case "solveHint":
     case "acceptLearningSuggestion":
       return isBoundedString(value.id, 1, 200) ? value as WebviewToExtension : undefined;
     case "dismissLearningSuggestion":

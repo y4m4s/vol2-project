@@ -1,6 +1,7 @@
 import { PageHeader } from "../webview/components/BackHeader";
 import { ChatInputComposer } from "../webview/components/ChatInputComposer";
 import { CurrentLearningSuggestion } from "../webview/components/LearningSuggestionChip";
+import { HintPrompt } from "../webview/components/HintPrompt";
 import { useApp } from "../webview/state/AppContext";
 import { formatTokenCount } from "../webview/utils/formatUsage";
 
@@ -118,6 +119,7 @@ export function S02Main() {
       )}
 
       <CurrentLearningSuggestion />
+      <HintPrompt />
       <ChatInputComposer />
     </div>
   );

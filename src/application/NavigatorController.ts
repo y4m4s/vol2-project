@@ -56,6 +56,7 @@ import {
 } from "./GuidanceInput";
 import { parseProviderCommand } from "../shared/providerCommands";
 import { getSkill } from "../shared/skills";
+import { hintEntryText, latestOpenHint, nextHintStage, type HintProgress } from "../shared/hintSession";
 import { LearningProfileService } from "../services/LearningProfileService";
 import { StuckDetectionCoordinator } from "./coordinators/StuckDetectionCoordinator";
 import { LearningSupportCoordinator, interventionKey, type InterventionOutcome } from "./coordinators/LearningSupportCoordinator";
@@ -119,6 +120,19 @@ interface GuidanceExecutionOptions {
   learnerBackground?: LearnerBackground;
   /** suggest モードで、回答の後に出す比較チップの候補。判定した時点の文書に結び付ける */
   comparisonSuggestion?: BoundSuggestionCandidate;
+  /** 段階的ヒント（slashCommand が hint のときだけ） */
+  hint?: HintProgress;
+}
+
+/** /hint の予想を書く欄。送信するまではメモリ上だけに持ち、AIは呼ばない。 */
+interface HintDraft {
+  id: string;
+  question?: string;
+  prediction?: string;
+  /** 欄を開いたときに編集していた文書 */
+  documentUri?: string;
+  /** つまずき検知の「相談する」から開いたときの論題 */
+  topicKey?: string;
 }
 
 type BoundSuggestionCandidate = ComparisonSuggestionCandidate & { documentUri: string; documentVersion: number };
@@ -202,6 +216,8 @@ export class NavigatorController implements vscode.Disposable {
   /** 比較を提示した時刻（`${学習中の言語}:${概念}:${言語}`）。同じ比較を30分は繰り返さない（セッション内のみ） */
   private readonly comparisonShownAt = new Map<string, number>();
   private learningSuggestion?: StoredLearningSuggestion;
+  private hintDraft?: HintDraft;
+  private composerTextActive = false;
   /** つまずき検知（Phase 3a）。判定と記録だけを行い、表示や介入は LearningSupportCoordinator が行う */
   private readonly stuckDetection?: StuckDetectionCoordinator;
   private readonly learningSupport?: LearningSupportCoordinator;
@@ -549,6 +565,7 @@ export class NavigatorController implements vscode.Disposable {
       learningHistory: this.feedbackStore.learningHistory
         ? { ...this.feedbackStore.learningHistory.summary(), weakAreas: this.feedbackStore.learningHistory.weakAreas() } : undefined,
       learningSuggestion: this.getVisibleLearningSuggestion(),
+      hintDraft: this.hintDraft && { id: this.hintDraft.id, question: this.hintDraft.question, prediction: this.hintDraft.prediction },
       knowledgeItems: this.initialized ? this.knowledgeCoordinator.buildItems(state) : [],
       selectedKnowledge: this.initialized ? this.knowledgeCoordinator.buildSelected(state) : undefined,
       savedKnowledgeSourceIds: this.initialized ? this.knowledgeStore.listSourceAdviceIds() : [],
@@ -687,22 +704,26 @@ export class NavigatorController implements vscode.Disposable {
 
   public async createConversationStream(): Promise<void> {
     this.learningSuggestion = undefined;
+    this.closeHintDraft();
     await this.conversationCoordinator.createStream();
   }
 
   public async selectConversationStream(streamId: string): Promise<void> {
     this.learningSuggestion = undefined;
+    this.closeHintDraft();
     await this.conversationCoordinator.selectStream(streamId);
   }
 
   public async deleteConversationStream(streamId: string): Promise<void> {
     this.learningSuggestion = undefined;
+    this.closeHintDraft();
     await this.conversationCoordinator.deleteStream(streamId);
     this.providerRoutingCoordinator.forget(streamId);
   }
 
   public async deleteAllConversationStreams(): Promise<void> {
     this.learningSuggestion = undefined;
+    this.closeHintDraft();
     await this.conversationCoordinator.deleteAllStreams();
     this.providerRoutingCoordinator.forget();
   }
@@ -715,6 +736,7 @@ export class NavigatorController implements vscode.Disposable {
     }
 
     const parsed = parseSlashInput(userPrompt);
+    if (this.beginHintDraft(parsed)) return;
     // 比較の要否は送信前に決める。案内（未登録の言語など）は LLM を呼ばずに表示して終える。
     const comparison = this.resolveComparison(kind ?? "manual", parsed.slashCommand, parsed.userPrompt,
       vscode.window?.activeTextEditor?.document.languageId, true);
@@ -760,6 +782,7 @@ export class NavigatorController implements vscode.Disposable {
     }
 
     const parsed = parseSlashInput(userPrompt);
+    if (this.beginHintDraft(parsed)) return;
     const comparison = this.resolveComparison("manual", parsed.slashCommand, parsed.userPrompt,
       vscode.window?.activeTextEditor?.document.languageId, true);
     if (comparison.notice) {
@@ -777,6 +800,121 @@ export class NavigatorController implements vscode.Disposable {
       );
       return { ...options, learnerBackground: comparison.background, comparisonSuggestion: comparison.suggestion };
     });
+  }
+
+  /** /hint は、AIを呼ぶ前に予想を書く欄を開く。ほかの相談を始めたら、開いていた欄は閉じる。 */
+  private beginHintDraft(parsed: { slashCommand?: SlashCommand; userPrompt?: string }): boolean {
+    if (parsed.slashCommand !== "hint") {
+      this.closeHintDraft();
+      return false;
+    }
+    if (this.sessionStore.getState().requestState !== "idle") {
+      this.patchGuidanceSession({ statusMessage: { kind: "info", text: "別の助言を処理中です。完了してからもう一度送信してください。" } });
+      return true;
+    }
+    this.openHintDraft({ question: parsed.userPrompt, documentUri: vscode.window?.activeTextEditor?.document.uri.toString() });
+    return true;
+  }
+
+  private openHintDraft(draft: Omit<HintDraft, "id">): void {
+    this.closeHintDraft();
+    this.hintDraft = { id: randomUUID(), ...draft };
+    this.syncComposerActivity();
+    this.patchSession({ statusMessage: undefined });
+  }
+
+  /** 送信せずに閉じる。つまずきの相談から開いていれば、その論題の提案は却下として扱う。 */
+  private closeHintDraft(): void {
+    const draft = this.hintDraft;
+    if (!draft) return;
+    this.clearHintDraft();
+    if (draft.topicKey) this.learningSupport?.dismiss(draft.topicKey);
+  }
+
+  private clearHintDraft(): void {
+    this.hintDraft = undefined;
+    this.syncComposerActivity();
+    this.patchSession({});
+  }
+
+  public cancelHint(id: string): void {
+    if (this.hintDraft?.id === id) this.closeHintDraft();
+  }
+
+  /** 段階1のヒントを生成する。失敗・中断したときは、書いた予想を残して欄を開いたままにする。 */
+  public async startHint(id: string, prediction?: string): Promise<void> {
+    const draft = this.hintDraft;
+    if (!draft || draft.id !== id || this.sessionStore.getState().requestState !== "idle") return;
+    draft.prediction = prediction?.trim() || undefined;
+    const { topicKey } = draft;
+    if (draft.documentUri && vscode.window?.activeTextEditor?.document.uri.toString() !== draft.documentUri) {
+      try {
+        await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(vscode.Uri.parse(draft.documentUri)));
+      } catch {
+        this.patchGuidanceSession({ statusMessage: { kind: "warning", text: "ヒントの対象のファイルを開けませんでした。" } });
+        return;
+      }
+      // 開いている間の二重クリックや、別の操作で閉じられた場合
+      if (this.hintDraft !== draft || this.sessionStore.getState().requestState !== "idle") return;
+    }
+    if (topicKey) {
+      // 予想を書いている間に自力で直していれば、AIを呼ばずに終える。スコアの減衰だけでは止めない。
+      this.stuckDetection?.refreshAssessments();
+      if (!this.activeLearningTopic(topicKey)) {
+        this.closeHintDraft();
+        this.patchGuidanceSession({ statusMessage: { kind: "info", text: "エラーが解消したか、相談の対象が見つからなくなったため、ヒントを生成しませんでした。" } });
+        return;
+      }
+      this.learningSupport?.begin(topicKey);
+    }
+    let outcome: InterventionOutcome = "skipped";
+    try {
+      const result = await this.requestHint(
+        { sessionId: randomUUID(), stage: 1, question: draft.question, prediction: draft.prediction },
+        () => { if (this.hintDraft === draft) this.clearHintDraft(); }, topicKey
+      );
+      outcome = result.outcome ?? (result.ok ? "advice" : "skipped");
+    } finally { if (topicKey) this.learningSupport?.finish(topicKey, outcome); }
+  }
+
+  /** 「もう少しヒント」。最初の質問と対象ファイルを引き継ぎ、現在のコードで次の段階を生成する。 */
+  public async continueHint(entryId: string): Promise<void> {
+    const state = this.sessionStore.getState();
+    const entry = latestOpenHint(state.conversationHistory);
+    if (state.requestState !== "idle" || !entry?.hint || entry.id !== entryId) return;
+    const stage = nextHintStage(entry.hint.stage);
+    if (!stage) return;
+    const targetPath = entry.basedOn?.activeFilePath;
+    if (targetPath && this.contextCollector.collectPreview().activeFilePath !== targetPath &&
+      !await this.requestPlanCoordinator.openReferencedFile(targetPath)) return;
+    this.closeHintDraft();
+    const { sessionId, question, prediction } = entry.hint;
+    await this.requestHint({ sessionId, stage, question, prediction });
+  }
+
+  /** 「自分で解けた」。どの段階で解けたかを会話に残す。 */
+  public async solveHint(entryId: string): Promise<void> {
+    const state = this.sessionStore.getState();
+    const entry = latestOpenHint(state.conversationHistory);
+    if (state.requestState !== "idle" || !entry?.hint || entry.id !== entryId) return;
+    const hint = { ...entry.hint, solved: true };
+    this.patchSession({ conversationHistory: state.conversationHistory.map(item => item.id === entryId ? { ...item, hint } : item) });
+    try { await this.persistActiveConversationState(); }
+    catch (error) {
+      if (this.sessionStore.getState().activeConversationStreamId === state.activeConversationStreamId) {
+        this.patchSession({ conversationHistory: state.conversationHistory });
+      }
+      throw error;
+    }
+  }
+
+  private requestHint(hint: HintProgress, onSuccess?: () => void, topicKey?: string): Promise<{ ok: boolean; outcome?: InterventionOutcome }> {
+    const snapshot = topicKey ? this.contextCollector.automaticDocumentSnapshot() : undefined;
+    return this.executeGuidanceRequest(async () => ({
+      ...await this.buildCurrentContextGuidanceOptions(hint.question, false, undefined, "hint", "standard"),
+      hint,
+      ...(topicKey ? { learningTopicKey: topicKey, automaticDocumentSnapshot: snapshot } : {})
+    }), false, onSuccess);
   }
 
   private recordStuckHistoryEvent(event: StuckEvent): void {
@@ -893,6 +1031,7 @@ export class NavigatorController implements vscode.Disposable {
 
   /** 提案チップは、提案した文書を開いているときだけ表示する（別のファイルへ移ったら隠し、戻れば再表示する）。 */
   private getVisibleLearningSuggestion(): NavigatorViewModel["learningSuggestion"] {
+    if (this.hintDraft) return undefined;
     const stuck = this.stuckSuggestion;
     const currentDocument = vscode.window?.activeTextEditor?.document;
     if (stuck && currentDocument?.uri.toString() === stuck.documentUri && !this.isComparisonFileExcluded(currentDocument.uri.fsPath)) {
@@ -988,21 +1127,25 @@ export class NavigatorController implements vscode.Disposable {
       this.learningSupport?.invalidateSuggestion();
       return;
     }
-    if (!this.learningSupport?.begin(suggestion.topicKey)) return;
-    const snapshot = this.contextCollector.automaticDocumentSnapshot();
-    const comparison = this.resolveComparison("manual", undefined, undefined, document.languageId, false, topic);
     const compare = suggestion.comparison && this.getLearningProfile().comparisonMode === "suggest"
       ? resolveSuggestionBackground(this.getLearningProfile(), suggestion.comparison, document.languageId) : undefined;
-    const background = compare?.action === "background" ? compare.background : comparison.background;
-    if (compare?.action === "background" && suggestion.comparison) this.recordComparisonReaction(suggestion.id, suggestion.comparison, document.languageId, "click");
-    const question = compare?.action === "background"
-      ? `${compare.background.compareLanguageLabel}と比べて、この箇所を説明してください`
-      : topic.kind === "diagnostic" ? `L${line + 1}付近のエラーについて、解決に向けた着目点を教えてください` : `L${line + 1}付近のコードについて、次に確認する点を教えてください`;
+    if (compare?.action !== "background" || !suggestion.comparison) {
+      // 比較の提案でなければ、/hint と同じ段階的ヒントにする。
+      this.openHintDraft({
+        question: topic.kind === "diagnostic" ? `L${line + 1}付近のエラーについて、解決に向けた着目点を教えてください` : `L${line + 1}付近のコードについて、次に確認する点を教えてください`,
+        documentUri: suggestion.documentUri, topicKey: suggestion.topicKey
+      });
+      return;
+    }
+    if (!this.learningSupport?.begin(suggestion.topicKey)) return;
+    const snapshot = this.contextCollector.automaticDocumentSnapshot();
+    this.recordComparisonReaction(suggestion.id, suggestion.comparison, document.languageId, "click");
+    const question = `${compare.background.compareLanguageLabel}と比べて、この箇所を説明してください`;
     let outcome: InterventionOutcome = "skipped";
     try {
       const result = await this.executeGuidanceRequest(async () => {
-        const options = await this.buildCurrentContextGuidanceOptions(question, false, undefined, compare?.action === "background" ? "compare" : undefined, "standard");
-        return { ...options, learnerBackground: background, learningTopicKey: suggestion.topicKey, automaticDocumentSnapshot: snapshot };
+        const options = await this.buildCurrentContextGuidanceOptions(question, false, undefined, "compare", "standard");
+        return { ...options, learnerBackground: compare.background, learningTopicKey: suggestion.topicKey, automaticDocumentSnapshot: snapshot };
       });
       // 処理中・接続の確認・送信前の停止は試行に数えない。通信エラーは result.outcome が "error" になる。
       outcome = result.outcome ?? (result.ok ? "advice" : "skipped");
@@ -1228,7 +1371,13 @@ export class NavigatorController implements vscode.Disposable {
   }
 
   public setComposerActive(active: boolean): void {
-    this.adviceScheduler.setComposerActive(active);
+    this.composerTextActive = active;
+    this.syncComposerActivity();
+  }
+
+  /** 予想を書く欄を開いている間も、入力中として自動助言を待たせる。 */
+  private syncComposerActivity(): void {
+    this.adviceScheduler.setComposerActive(Boolean(this.composerTextActive || this.hintDraft));
   }
 
   public toggleAutoPause(): void {
@@ -1954,7 +2103,8 @@ export class NavigatorController implements vscode.Disposable {
       modelProfile,
       knowledgeItems,
       feedbackTendency: options.kind === "always" ? undefined : this.currentFeedbackTendency({ kind: options.kind, assistanceDepth, slashCommand: options.slashCommand }),
-      learnerBackground: options.learnerBackground
+      learnerBackground: options.learnerBackground,
+      hint: options.hint
     });
     let knowledgeItems = this.findReusableKnowledge(prepared.context);
     let sendPlan = reconcileForSend(knowledgeItems);
@@ -2001,7 +2151,8 @@ export class NavigatorController implements vscode.Disposable {
       if (options.kind === "always" && (this.sessionStore.getState().mode !== "always" || this.adviceScheduler.isComposerActive() || this.adviceScheduler.getState().paused || vscode.window.state?.focused === false)) {
         return { ok: false, outcome: "skipped" };
       }
-      if (!this.currentLearningTopic(options.learningTopicKey) ||
+      // ヒントは予想を書く時間があるので、その間のスコアの減衰では止めない。
+      if (!(options.hint ? this.activeLearningTopic(options.learningTopicKey) : this.currentLearningTopic(options.learningTopicKey)) ||
         options.automaticDocumentSnapshot !== this.contextCollector.automaticDocumentSnapshot()) {
         await this.discardLearningConsultation(options, screenBeforeRequest, undefined, preview, "相談の準備中にコードが変わったため、送信しませんでした。");
         return { ok: false, outcome: "stale" };
@@ -2012,7 +2163,7 @@ export class NavigatorController implements vscode.Disposable {
     // 古い state から組むと、その間に入った更新を巻き戻してしまう。
     const nextHistory = [...this.sessionStore.getState().conversationHistory];
     let pushedUserEntry: NavigatorSessionState["conversationHistory"][number] | undefined;
-    const userEntryText = resolveUserEntryText(
+    const userEntryText = options.hint ? hintEntryText(options.hint) : resolveUserEntryText(
       options.kind,
       options.userPrompt,
       options.slashCommand,
@@ -2032,6 +2183,7 @@ export class NavigatorController implements vscode.Disposable {
       ));
       const userEntry = nextHistory.at(-1)!;
       pushedUserEntry = userEntry;
+      if (options.hint) userEntry.hint = { sessionId: options.hint.sessionId, stage: options.hint.stage };
       userEntry.providerId = this.connectionService.getProviderId();
       userEntry.transmissionClass = newEntryTransmissionClass(conversationDestination(this.connectionService.getConnectedModel()), referenceLocalOnly);
       if (prepared.context.referenceDocuments?.length || referenceLocalOnly || prepared.requestPlan.referenceSourceIds?.length) userEntry.requestPlan = prepared.requestPlan;
@@ -2074,7 +2226,8 @@ export class NavigatorController implements vscode.Disposable {
               assistanceDepth,
               slashCommand: options.slashCommand
             }),
-        learnerBackground: options.learnerBackground
+        learnerBackground: options.learnerBackground,
+        ...(options.hint ? { hint: { stage: options.hint.stage, prediction: options.hint.prediction } } : {})
       },
       tokenSource.token
     );
@@ -2188,6 +2341,7 @@ export class NavigatorController implements vscode.Disposable {
         result.responseMetadata,
         result.focus
       );
+      if (options.hint) assistantEntry.hint = options.hint;
       if (result.usage) {
         const reportedCostUsd = result.usage.costUsd;
         assistantEntry.tokenUsage = {

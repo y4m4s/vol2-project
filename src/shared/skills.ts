@@ -1,3 +1,4 @@
+import type { HintStage } from "./hintSession";
 import type { AssistanceDepth, ContextCategoryKey, SlashCommandScope } from "./types";
 
 /**
@@ -41,26 +42,61 @@ export interface SkillDefinition {
   userEntryText: (scope?: SlashCommandScope) => string;
   // 深さルールの上書き（AdviceService.getDepthRule 相当）。省略時は標準の low/high ルールを使う。
   depthRule?: (depth: AssistanceDepth) => string;
-  // ②: 選択時のみプロンプトへ注入される指示本体。
-  buildInstruction: (depth: AssistanceDepth, scope?: SlashCommandScope) => string;
+  // ②: 選択時のみプロンプトへ注入される指示本体。hintStage は /hint だけが使う。
+  buildInstruction: (depth: AssistanceDepth, scope?: SlashCommandScope, hintStage?: HintStage) => string;
 }
+
+// /hint の段階ごとに、明かしてよい範囲を決める（docs/23-staged-hints.md）。
+const HINT_STAGE_INSTRUCTIONS: Record<HintStage, string[]> = {
+  1: [
+    // 段階1（見る場所）: 現在のコードの具体的な場所を1〜2か所と、読むか動かせば答えられる問いを1つだけ出してください。
+    "Stage 1 (where to look): name one or two concrete locations in the current code and ask exactly one question that the user can answer by reading or running the code.",
+    // 原因・仕組み・直し方・足りないものの名前は述べず、問いの中にも答えを入れないでください。
+    "Do not name the cause, the mechanism, the fix, or what is missing, and do not embed the answer in the question.",
+    // 問いは、その場所の値や実行順・結果について尋ねてください。コードにまだ書かれていないキーワード・演算子・APIの名前は出さないでください。
+    "Ask about a value, an order of execution, or a result at that location. Never mention a keyword, operator, or API that is not already written there, and never say that something is absent or forgotten.",
+    // 別の題材での例（よい例・悪い例）
+    'Example on another subject. Good: 「8行目の `total` には、リストが空のとき何が入っていますか？」 Bad: 「空のリストの判定がない点を確認してください」 (it tells the answer).',
+    // ユーザーの予想があれば、合っている点とずれている点に先に触れてください。すでに原因を言い当てていればそう伝え、確かめ方を1つ尋ねてください。
+    "If the user wrote a prediction, first say briefly which part is on track and which part is off. If it already identifies the cause, say so and ask how they would confirm it."
+  ],
+  2: [
+    // 段階2（考え方）: 関係する言語機能や仕組みを2〜4文で説明し、自分で確かめる方法を1つ示してください。
+    "Stage 2 (how to think): explain the language feature or mechanism involved in 2-4 sentences, then give one way for the user to check it.",
+    // ユーザーのコードの原因をそのまま言い切ったり、直し方を述べたりしないでください。
+    "Do not state outright what is wrong in the user's code, and do not state the fix."
+  ],
+  3: [
+    // 段階3（具体的な説明）: ユーザーのコードの原因と直す方向を言葉で説明してください。この段階では、解決策を述べないという一般の規則より優先します。
+    "Stage 3 (concrete explanation): state the cause in the user's code and the direction of the fix in words. This takes precedence over the general rule against stating fixes.",
+    // 例を出す場合は、名前も目的も違う別の題材の短い例を1つまで。ユーザーのコードを直した形は見せないでください。
+    "You may add one short code example about a different subject, with different names and purpose. Never show the corrected version of the user's code or a line they could paste into it as is."
+  ]
+};
 
 export const SKILLS = {
   hint: {
-    description: "Short hints and checkpoints to get unstuck without giving the answer.",
+    description: "Staged hints that reveal a little at a time without giving the answer.",
     // 詰まりの手元に集中する（選択・診断・最近の編集）。構造系や関連ファイルは送らない。
     contextPreset: ["activeFile", "selection", "diagnostics", "recentEdits"],
     suggestions: [
-      { commandText: "/hint", title: "ヒント", description: "詰まりをほどく短い確認ポイント", icon: "lightbulb" }
+      { commandText: "/hint", title: "ヒント", description: "3段階で少しずつ手がかりを出す", icon: "lightbulb" }
     ],
     // ヒントをください
     userEntryText: () => "ヒントをください",
-    buildInstruction: (depth) =>
-      depth === "high"
-        // 詰まりをほどくために、原因候補を広げすぎず、確認順を3-5個で整理してください。完成した修正案ではなく、ユーザーが次に観察するポイントを中心にしてください。
-        ? "To help break the impasse, organize 3-5 things to check in order without spreading the candidate causes too wide. Center on the points the user should observe next, not a finished fix."
-        // 詰まりをほどくための短いヒントを2-3個だけ出してください。答えや完成コードは出さず、見る場所と問いを中心にしてください。
-        : "Give only 2-3 short hints to break the impasse. Do not give the answer or finished code; center on where to look and what to ask."
+    // 明かす範囲は段階だけで決め、推論強度では変えない。
+    depthRule: (depth) => depth === "high"
+      ? "- Hint mode: the hint stage decides how much to reveal. Depth only allows one extra sentence of reasoning; it never unlocks a later stage."
+      : "- Hint mode: the hint stage decides how much to reveal. Keep it short.",
+    buildInstruction: (_depth, _scope, stage = 1) => [
+      // これは3段階のヒントの段階Nです。この段階で許された範囲だけを、1つの論点について出してください。
+      `This is stage ${stage} of a 3-stage hint. Reveal only what this stage allows, about one issue.`,
+      ...HINT_STAGE_INSTRUCTIONS[stage],
+      // 前の段階のヒントは会話メモリにあります。繰り返さず、現在のコードに合わせてください。
+      ...(stage > 1 ? ["Earlier hints may appear in the conversation memory; build on them without repeating them. The code may have changed since then, so follow the current code."] : []),
+      // コードに具体的な問題が見当たらなければ、作り出さずにそう伝え、期待した動きを尋ねてください。
+      "If the supplied code shows no concrete problem, say so instead of inventing one, and ask what the user expected to happen."
+    ].join("\n")
   },
   next: {
     description: "Organize what to verify and what to tackle next after reaching a milestone.",

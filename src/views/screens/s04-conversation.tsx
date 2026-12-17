@@ -4,12 +4,14 @@ import type { ReactNode, UIEvent } from "react";
 import { PageHeader } from "../webview/components/BackHeader";
 import { ChatInputComposer } from "../webview/components/ChatInputComposer";
 import { CurrentLearningSuggestion } from "../webview/components/LearningSuggestionChip";
+import { HintActions, HintPrompt } from "../webview/components/HintPrompt";
 import { MermaidDiagram } from "../webview/components/MermaidDiagram";
 import { ReferencedFilesBadge } from "../webview/components/ReferencedFilesBadge";
 import { useApp } from "../webview/state/AppContext";
 import { formatTime } from "../webview/utils/formatTime";
 import { formatCostUsd, formatTokenCount } from "../webview/utils/formatUsage";
 import { getSelectionLabel } from "../webview/utils/labelUtils";
+import { HINT_STAGE_COUNT, latestOpenHint } from "../../shared/hintSession";
 import type { ConversationEntry, FeedbackRating, RequestPlanSnapshot, TokenUsage } from "../../shared/types";
 
 declare global {
@@ -68,6 +70,7 @@ export function S04Conversation() {
       ? "generating"
       : undefined;
 
+  const openHintId = latestOpenHint(conversationHistory)?.id;
   const activeStream = conversationStreams.find((stream) => stream.id === activeConversationStreamId);
 
   return (
@@ -101,6 +104,8 @@ export function S04Conversation() {
             alreadySaved={savedKnowledgeSourceIds.includes(entry.id)}
             isSavingKnowledge={requestState === "saving_knowledge"}
             isFeedbackDisabled={requestState !== "idle"}
+            isOpenHint={entry.id === openHintId}
+            canAsk={viewModel.canAskForGuidance}
             onSave={(id) => send({ type: "saveKnowledge", id })}
             onRate={(id, rating) => send({ type: "rateAdvice", id, rating })}
           />
@@ -112,6 +117,7 @@ export function S04Conversation() {
       </div>
 
       <CurrentLearningSuggestion />
+      <HintPrompt />
 
       <div className="s04-stateless-note">
         各質問では、その時点の作業文脈、入力内容、入力予算内の会話メモリをAIへ送信します。
@@ -127,6 +133,8 @@ function ChatBubble(
     alreadySaved,
     isSavingKnowledge,
     isFeedbackDisabled,
+    isOpenHint,
+    canAsk,
     onSave,
     onRate
   }: {
@@ -134,6 +142,8 @@ function ChatBubble(
     alreadySaved: boolean;
     isSavingKnowledge: boolean;
     isFeedbackDisabled: boolean;
+    isOpenHint: boolean;
+    canAsk: boolean;
     onSave: (id: string) => void;
     onRate: (id: string, rating: FeedbackRating) => void;
   }
@@ -143,7 +153,7 @@ function ChatBubble(
   const selectedText = entry.basedOn?.selectedTextPreview;
   const isSelectionRequest = isUser && entry.kind === "context" && Boolean(selectedText);
   const slashCommandLabel = entry.slashCommand
-    ? `/${entry.slashCommand}${entry.slashCommandScope === "deep" ? " deep" : ""}`
+    ? `/${entry.slashCommand}${entry.slashCommandScope === "deep" ? " deep" : ""}${entry.hint ? ` ${entry.hint.stage}/${HINT_STAGE_COUNT}` : ""}`
     : undefined;
   const depthLabel = entry.assistanceDepth === "high" ? "推論強度: 高" : entry.assistanceDepth === "low" ? "推論強度: 低" : undefined;
   const modelLabel = !isUser ? entry.modelLabel : undefined;
@@ -192,6 +202,10 @@ function ChatBubble(
           </div>
         )}
       </div>
+
+      {!isUser && entry.hint && (
+        <HintActions entryId={entry.id} hint={entry.hint} open={isOpenHint} disabled={isFeedbackDisabled} canAsk={canAsk} />
+      )}
 
       {!isUser && (
         <ResponseActions

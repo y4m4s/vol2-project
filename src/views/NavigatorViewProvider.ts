@@ -137,6 +137,18 @@ export class NavigatorViewProvider implements vscode.WebviewViewProvider, vscode
           case "saveLearningProfile":
             await this.controller.saveLearningProfile(message.profile);
             return;
+          case "startHint":
+            await this.controller.startHint(message.id, message.prediction);
+            return;
+          case "cancelHint":
+            this.controller.cancelHint(message.id);
+            return;
+          case "continueHint":
+            await this.controller.continueHint(message.id);
+            return;
+          case "solveHint":
+            await this.controller.solveHint(message.id);
+            return;
           case "acceptLearningSuggestion":
             await this.controller.acceptLearningSuggestion(message.id);
             return;

@@ -3,6 +3,7 @@ import { repeatsExistingCallProposal } from "./AutomaticAdviceGrounding";
 import { parseAutomaticFocus } from "../shared/automaticGuidance";
 import { MAX_GUIDANCE_RESPONSE_CHARS } from "./AiRequestPolicy";
 import type { LearnerBackground } from "./ComparisonPolicy";
+import type { HintPromptInput, HintStage } from "../shared/hintSession";
 import { LANGUAGE_CATALOG } from "../shared/learningProfile";
 
 export type GuidanceResponseValidation =
@@ -32,6 +33,8 @@ export interface GuidanceResponseValidationOptions {
   automaticCurrentCode?: readonly string[];
   /** 既知言語との比較を明示的に求めた相談。2つの言語の短い断片を並べられる */
   explicitComparison?: boolean;
+  /** 段階的ヒント。1・2ではコードブロックを、3では2つ目以降を通さない */
+  hintStage?: HintStage;
 }
 
 /** 既知言語との比較を明示的に求めた相談か（助言に短く含める inline と自動助言は含めない）。 */
@@ -70,12 +73,14 @@ export interface GuidanceEnvelopeDiagnostic {
 
 export function guidanceResponseValidationOptions(input: {
   kind: GuidanceKind; userPrompt?: string; context: GuidanceContext; automaticObservation?: AutomaticGuidanceObservation;
-  slashCommand?: SlashCommand; learnerBackground?: LearnerBackground;
+  slashCommand?: SlashCommand; learnerBackground?: LearnerBackground; hint?: HintPromptInput;
 }): GuidanceResponseValidationOptions {
-  const allowImplementationCode = userExplicitlyRequestedImplementationCode(input.userPrompt);
+  // 段階的ヒントでは、質問でコードを頼まれていても完成形を出さない。
+  const allowImplementationCode = !input.hint && userExplicitlyRequestedImplementationCode(input.userPrompt);
   return {
     kind: input.kind, allowImplementationCode,
     ...(isExplicitComparison(input) ? { explicitComparison: true } : {}),
+    ...(input.hint ? { hintStage: input.hint.stage } : {}),
     ...(input.kind === "always" && input.context.additionalContext?.trim() && !allowImplementationCode
       ? { automaticCurrentCode: [input.context.activeFileExcerpt,
           input.automaticObservation?.cursorExcerpt?.replaceAll("<<<NAVICOM_CURSOR>>>", "")]
@@ -132,6 +137,7 @@ export function validateGuidanceResponse(
       slashCommand === "flow",
       options.explicitComparison
         ? SHORT_COMPARISON_CODE_MAX_BLOCKS
+        : options.hintStage ? Number(options.hintStage === 3)
         : slashCommand === undefined && (options.kind === "manual" || options.kind === "context") ? 1 : 0
     )
   ) {
