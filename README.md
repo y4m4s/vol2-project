@@ -124,6 +124,9 @@ npm run compile
 ビルド完了後、VS Code で **F5** キーを押すか、実行とデバッグパネルから **Run Extension** を選択します。  
 新しい Extension Development Host ウィンドウが起動し、アクティビティバーに NaviCom アイコンが表示されます。
 
+> **GitHub Copilot を使うときは、F5 ではなく Ctrl+F5（デバッグなしで実行）で起動してください。**
+> VS Code 1.151.0 / Copilot Chat 0.79.0 では、デバッガーを付けると Copilot が応答せず、「Copilot の接続確認がタイムアウトしました」と表示されます（2026-12-17 に Windows で確認）。待ち時間の設定を延ばしても解消しません。**Watch Extension** を使う場合も同じです。Ctrl+F5 ではブレークポイントは使えません。
+
 ### ウォッチモードでの開発
 
 TypeScript の変更を都度コンパイルする場合は、2つのターミナルでそれぞれ起動します。
