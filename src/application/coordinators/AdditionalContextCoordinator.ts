@@ -2,10 +2,11 @@ import * as vscode from "vscode";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import type { ContextSource, ReferenceContextView, ReferenceDocument, ReferenceExcerpt, ReferenceKind, ReferenceScope } from "../../shared/referenceContext";
+import type { ContextSource, ContextSourceView, ReferenceContextView, ReferenceDocument, ReferenceExcerpt, ReferenceKind, ReferenceScope } from "../../shared/referenceContext";
 import type { ConversationEntry, GuidanceContext } from "../../shared/types";
 import { ContextSourceRegistry } from "../../services/ContextSourceRegistry";
 import { isInsideReferenceRoot, ReferenceDocumentService } from "../../services/ReferenceDocumentService";
+import { detectProjectReferences, PROJECT_REFERENCE_WATCH_GLOB, type ProjectReferenceLocation, type ProjectReferenceRegistry } from "../../services/ProjectReferences";
 import { isPathExcluded, PATH_CASE_INSENSITIVE } from "../../services/globMatch";
 import { PROTECTED_EXCLUDED_GLOBS } from "../../services/protectedGlobs";
 import { isExcludedByReferenceStatus, matchesReferenceScope, parseReferencePatterns, referenceQueryTerms, resolveReferenceContext } from "../../services/ReferenceContextResolver";
@@ -18,6 +19,9 @@ import { isReferenceTextPath, REFERENCE_TEXT_EXTENSIONS } from "../../shared/ref
  * Within this window the cached catalog is used; the files actually sent are always re-hashed.
  */
 export const REFERENCE_FULL_RESCAN_INTERVAL_MS = 30_000;
+
+/** プロジェクトの規約と、ADR・Skillsそれぞれの検索抜粋の上限。会話の添付（5件）とは別枠にして、添付を押し出さない。 */
+const PROJECT_EXCERPT_LIMIT = 3;
 
 /** 外部送信の許可を取り消した添付の記録。添付を外した後や、別の会話・ナレッジでも取り消しを守るために使う。 */
 export interface ReferenceRevocations {
@@ -36,6 +40,9 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
   private readonly listeners: vscode.Disposable[] = [];
   private pending?: Promise<void>;
   private timer?: ReturnType<typeof setTimeout>;
+  private detectionTimer?: ReturnType<typeof setTimeout>;
+  /** リポジトリで見つけた規約・ADR・Skillsの場所 */
+  private projectLocations: ProjectReferenceLocation[] = [];
   private disposed = false;
   private dirty = true;
   private lastScanAt = 0;
@@ -43,14 +50,23 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
   public conversationId?: string;
   private readonly service = new ReferenceDocumentService();
   public constructor(private readonly registry: ContextSourceRegistry, private readonly changed: () => void,
-    private readonly excluded: () => readonly string[], private readonly revocations: ReferenceRevocations = NO_REVOCATIONS) {}
+    private readonly excluded: () => readonly string[], private readonly revocations: ReferenceRevocations = NO_REVOCATIONS,
+    private readonly project?: ProjectReferenceRegistry) {}
 
+  /** 会話の添付だけを返す。会話に保存する値なので、プロジェクトの参照は含めない。 */
   public sources(): ContextSource[] { return this.registry.list(); }
+  private projectSources(): ContextSource[] {
+    return this.project && this.project.access !== "off" ? this.projectLocations.map(location => this.project!.toSource(location)) : [];
+  }
+  private allSources(): ContextSource[] { return [...this.registry.list(), ...this.projectSources()]; }
+  /** 添付またはプロジェクトの参照の設定が、外部送信可になっているか（取り消しの記録は見ない） */
+  public isDeclaredExternal(id: string): boolean { return this.allSources().some(source => source.id === id && !source.localOnly); }
   /** 共有の取り消しは送信のたびに照合する。会話に保存した添付ごとの設定は上書きしない。 */
   private effectiveSources(): ContextSource[] {
-    return this.registry.list().map(source => ({
-      ...source, localOnly: source.localOnly || this.revocations.isRevoked(source.id) !== false
-    }));
+    return this.allSources().map(source => this.withRevocation(source));
+  }
+  private withRevocation(source: ContextSource): ContextSource {
+    return { ...source, localOnly: source.localOnly || this.revocations.isRevoked(source.id) !== false };
   }
   public async importLegacy(): Promise<void> {
     this.requireTrust();
@@ -75,17 +91,25 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
     this.schedule();
   }
   public view(): ReferenceContextView {
-    return { revision: this.revision, trusted: vscode.workspace.isTrusted, legacyAvailable: this.registry.legacySources().some(source => !this.sources().some(item => item.id === source.id)), workspaceAvailable: Boolean(vscode.workspace.workspaceFolders?.length), sources: this.effectiveSources().map(source => {
-      const { uri: _uri, workspaceRoot: _root, ...safeSource } = source;
-      let location: string | undefined;
-      try { location = fileURLToPath(source.uri); } catch { /* Invalid saved URI is reported by scanning. */ }
-      return { source: safeSource, location, status: !source.enabled ? "disabled" : !vscode.workspace.isTrusted ? "restricted" : this.pending ? "scanning" : this.errors.get(source.id)?.length ? "error" : "ready",
-        documentCount: this.documents.filter(doc => doc.sourceId === source.id).length, errors: this.errors.get(source.id) ?? [],
-        documents: this.documents.filter(doc => doc.sourceId === source.id && (source.kind !== "skill" || doc.skill)).map(doc => ({
-          id: doc.id, path: doc.relativePath, title: doc.title, description: doc.skill?.description,
-          selected: source.selectedPaths.includes(doc.relativePath)
-        })) };
-    }) };
+    return { revision: this.revision, trusted: vscode.workspace.isTrusted, legacyAvailable: this.registry.legacySources().some(source => !this.sources().some(item => item.id === source.id)), workspaceAvailable: Boolean(vscode.workspace.workspaceFolders?.length), project: this.projectView(),
+      sources: this.registry.list().map(source => this.sourceView(this.withRevocation(source))) };
+  }
+  private projectView(): ReferenceContextView["project"] {
+    const project = this.project;
+    if (!project || !vscode.workspace.isTrusted || (project.access === "off" && !this.projectLocations.length)) return undefined;
+    return { access: project.access, items: this.projectLocations.map(location =>
+      ({ ...this.sourceView(this.withRevocation(project.toSource(location))), path: location.path })) };
+  }
+  private sourceView(source: ContextSource): ContextSourceView {
+    const { uri: _uri, workspaceRoot: _root, ...safeSource } = source;
+    let location: string | undefined;
+    try { location = fileURLToPath(source.uri); } catch { /* Invalid saved URI is reported by scanning. */ }
+    return { source: safeSource, location, status: !source.enabled ? "disabled" : !vscode.workspace.isTrusted ? "restricted" : this.pending ? "scanning" : this.errors.get(source.id)?.length ? "error" : "ready",
+      documentCount: this.documents.filter(doc => doc.sourceId === source.id).length, errors: this.errors.get(source.id) ?? [],
+      documents: this.documents.filter(doc => doc.sourceId === source.id && (source.kind !== "skill" || doc.skill)).map(doc => ({
+        id: doc.id, path: doc.relativePath, title: doc.title, description: doc.skill?.description,
+        selected: source.selectedPaths.includes(doc.relativePath)
+      })) };
   }
   public async add(kind: ReferenceKind, directory: boolean, scope: ReferenceScope): Promise<void> {
     this.requireTrust();
@@ -123,7 +147,8 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
   }
   public async setEnabled(id: string, enabled: boolean): Promise<void> {
     if (enabled) this.requireTrust();
-    await this.registry.update(sources => sources.map(source => source.id === id ? { ...source, enabled } : source));
+    if (this.projectSources().some(source => source.id === id)) await this.project!.setEnabled(id, enabled);
+    else await this.registry.update(sources => sources.map(source => source.id === id ? { ...source, enabled } : source));
     this.invalidate(); this.installWatchers(); await this.refresh();
   }
   public async configure(id: string): Promise<void> {
@@ -165,6 +190,39 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
     await update();
     this.invalidate(); await this.refresh();
   }
+  /** プロジェクトの規約・ADR・Skillsの利用を、会話ではなくワークスペース単位で決める。 */
+  public async configureProject(): Promise<void> {
+    this.requireTrust();
+    const project = this.project;
+    if (!project) return;
+    await this.detectProject();
+    if (project.access === "off" && !this.projectLocations.length) throw new ReferenceContextError("プロジェクトの規約・ADR・Skillsが見つかりませんでした。");
+    const current = (access: string) => project.access === access ? "現在の設定" : undefined;
+    const option = await vscode.window.showQuickPick([
+      { label: "外部AIへの送信も許可して使う", description: current("external"), detail: "選択中の接続先に関連箇所を送ります。", action: "external" as const },
+      { label: "このPC上のLLMだけで使う", description: current("local"), detail: "外部AIには送りません。許可済みだった場合は、この資料を使った過去の回答・ナレッジの外部送信も止めます。", action: "local" as const },
+      { label: "使わない", description: current("off"), detail: "今後の回答で読みません。過去の回答の送信許可は変わりません。", action: "off" as const }
+    ], { title: `プロジェクトの規約・ADR・Skills（${this.projectLocations.map(location => location.path).join("、") || "見つかりません"}）` });
+    if (!option) return;
+    if (option.action === "external" && await vscode.window.showWarningMessage(
+      "プロジェクトの規約・ADR・Skillsの関連箇所と、その内容を含む回答・履歴・ナレッジが、接続先の外部AIに送信されます。", { modal: true,
+        detail: `対象: ${this.projectLocations.map(location => location.path).join("、")}\nこのプロジェクトのすべての会話に適用します。決まった場所に後から追加されたファイルも対象です。` },
+      "外部送信を許可") !== "外部送信を許可") return;
+    // 見つかった場所すべてに出所IDを割り当ててから、許可・取り消しを記録する。
+    this.projectLocations.forEach(location => project.toSource(location));
+    if (option.action === "external") {
+      for (const id of project.ids()) await this.revocations.set(id, false);
+      await project.setAccess("external");
+    } else if (option.action === "local" || project.access === "local") {
+      // 取り消しは共有DBが使えない間も、このワークスペースには反映する。
+      try { for (const id of project.ids()) await this.revocations.set(id, true); }
+      catch (cause) {
+        throw new ReferenceContextError("このプロジェクトの設定は変更しました。他のウィンドウや過去のナレッジに適用する取り消し記録を保存できませんでした。もう一度同じ設定を選んでください。", { cause });
+      }
+      finally { await project.setAccess(option.action); this.invalidate(); }
+    } else await project.setAccess("off");
+    this.invalidate(); this.installWatchers(); await this.refresh();
+  }
   public async selectDocuments(id: string): Promise<void> {
     this.requireTrust(); await this.refresh();
     const source = this.registry.list().find(source => source.id === id);
@@ -181,7 +239,7 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
   public async openDocument(id: string): Promise<void> {
     this.requireTrust(); await this.refresh(true);
     const doc = this.documents.find(doc => doc.id === id);
-    const source = this.registry.list().find(source => source.id === doc?.sourceId && source.enabled);
+    const source = this.allSources().find(source => source.id === doc?.sourceId && source.enabled);
     if (!doc || !source) throw new Error("参照資料が削除されたか、利用できなくなりました。");
     const base = fileURLToPath(source.uri);
     const file = path.resolve(source.directory ? base : path.dirname(base), doc.relativePath);
@@ -197,17 +255,30 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
     activePath?: string; fresh?: boolean; search?: ReferenceSearchRequest; verifiedLocal?: boolean;
   } = {}): Promise<ReferenceExcerpt[]> {
     const { activePath, fresh, search, verifiedLocal } = options;
-    if (!vscode.workspace.isTrusted || !this.registry.list().some(source => source.enabled)) return [];
+    const projectEnabled = Boolean(this.project && this.project.access !== "off");
+    if (!vscode.workspace.isTrusted || (!projectEnabled && !this.registry.list().some(source => source.enabled))) return [];
     await this.refresh(fresh && Date.now() - this.lastScanAt >= REFERENCE_FULL_RESCAN_INTERVAL_MS);
-    const sources = this.registry.list();
+    const sources = this.allSources();
     const requestedSkills = this.documents.filter(doc => doc.skill && search?.documentIds.includes(doc.id) &&
       sources.some(source => source.id === doc.sourceId && source.kind === "skill" && !source.selectedPaths.includes(doc.relativePath)));
     // Legacy Skill-only catalogs initially contain metadata. Load the requested bundles
     // in one bounded scan, without changing the conversation's persistent selection.
     if (requestedSkills.length) await this.refresh(true, requestedSkills);
     const { relative, root } = this.activeFileScope(activePath);
-    const rank = (group: ContextSource[]) => resolveReferenceContext(group, this.documents, context, question,
-      relative, root, search?.documentIds, search?.queries);
+    const projectIds = new Set(this.projectSources().map(source => source.id));
+    const rankGroup = (group: ContextSource[], limit?: number) => resolveReferenceContext(group, this.documents, context, question,
+      relative, root, search?.documentIds, search?.queries, limit);
+    const rank = (group: ContextSource[]) => {
+      const excerpts = rankGroup(group.filter(source => !projectIds.has(source.id)));
+      const project = group.filter(source => projectIds.has(source.id));
+      // 規約は関連語がなくても候補になるため、ADR・Skillsとも枠を分ける。
+      for (const excerpt of [...rankGroup(project.filter(source => source.kind === "rules"), PROJECT_EXCERPT_LIMIT),
+        ...rankGroup(project.filter(source => source.kind !== "rules"), PROJECT_EXCERPT_LIMIT)]) {
+        // 同じファイルを会話にも添付している場合は、添付の側だけを使う。
+        if (excerpt.required || !excerpts.some(item => item.hash === excerpt.hash && item.startLine === excerpt.startLine)) excerpts.push(excerpt);
+      }
+      return excerpts;
+    };
     const current = this.effectiveSources();
     if (verifiedLocal) return rank(current);
     // Keep withheld provenance, but never let it occupy a sendable excerpt slot.
@@ -221,7 +292,9 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
     if (!vscode.workspace.isTrusted) return [];
     const terms = referenceQueryTerms(`${question}\n${context.additionalContext ?? ""}\n${context.activeFileLanguage ?? ""}`);
     const { relative, root } = this.activeFileScope(activePath);
-    const sources = this.effectiveSources().filter(source => (verifiedLocal || !source.localOnly) &&
+    // プロジェクトの規約は常に候補に入るので、検索計画（追加のAI呼び出し）の対象にしない。
+    const projectRules = new Set(this.projectSources().filter(source => source.kind === "rules").map(source => source.id));
+    const sources = this.effectiveSources().filter(source => !projectRules.has(source.id) && (verifiedLocal || !source.localOnly) &&
       matchesReferenceScope(source, context.activeFileLanguage, relative, root));
     // Metadata can be confidential too. Never expose private paths or Skill descriptions to cloud models.
     const items = this.documents.filter(doc => sources.some(source => source.id === doc.sourceId && !source.alwaysInclude &&
@@ -267,11 +340,12 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
    * confirmedOnly は会話・ナレッジに残す区分用で、記録を読めないだけの制限を含めない（送信の可否には使わない）。
    */
   public protectHistory(entries: readonly ConversationEntry[], sources: readonly ContextSource[] = this.registry.list(), confirmedOnly = false): ConversationEntry[] {
+    const project = this.projectSources();
     return entries.map(entry => {
       if (entry.transmissionClass === "excluded") return entry;
       const ids = entry.requestPlan?.referenceSourceIds ?? entry.requestPlan?.referenceDocuments?.map(doc => doc.sourceId) ?? [];
       const restricted = ids.some(id => {
-        const source = sources.find(source => source.id === id);
+        const source = sources.find(source => source.id === id) ?? project.find(source => source.id === id);
         const revoked = this.revocations.isRevoked(id);
         return (confirmedOnly ? revoked === true : revoked !== false) || (source ? source.localOnly : entry.requestPlan?.referenceLocalOnly === undefined);
       });
@@ -280,7 +354,7 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
   }
   /** 今の会話でローカル限定になっている、または許可を取り消した添付を含むか */
   public hasRestrictedSource(ids: readonly string[]): boolean {
-    const sources = this.registry.list();
+    const sources = this.allSources();
     return ids.some(id => this.revocations.isRevoked(id) !== false || sources.some(source => source.id === id && source.localOnly));
   }
   /** 送信許可の記録がない旧ナレッジ用。今の会話で許可を確認できる場合だけ true */
@@ -292,12 +366,13 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
     if (this.disposed) return;
     if (this.pending) { await this.pending; await this.refresh(force, requestedSkills); return; }
     if (!force && !this.dirty) return;
-    if (!vscode.workspace.isTrusted) { this.documents = []; this.changed(); return; }
+    if (!vscode.workspace.isTrusted) { this.documents = []; this.projectLocations = []; this.changed(); return; }
     const generation = this.revision;
-    const sources = this.registry.list().map(source => ({ ...source, selectedPaths: [...new Set([
-      ...source.selectedPaths, ...requestedSkills.filter(doc => doc.sourceId === source.id).map(doc => doc.relativePath)
-    ])] }));
     const operation = (async () => {
+      await this.detectProject();
+      const sources = this.allSources().map(source => ({ ...source, selectedPaths: [...new Set([
+        ...source.selectedPaths, ...requestedSkills.filter(doc => doc.sourceId === source.id).map(doc => doc.relativePath)
+      ])] }));
       const scanned = await this.service.scan(sources, this.excluded(), (vscode.workspace.workspaceFolders ?? []).map(folder => folder.uri.fsPath));
       if (this.disposed || generation !== this.revision || !vscode.workspace.isTrusted) return;
       // Text, title, status and Skill metadata are derived from the content hash.
@@ -310,6 +385,21 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
     try { await operation; }
     finally { this.pending = undefined; if (!this.disposed) this.changed(); }
     if (this.dirty) await this.refresh(false, requestedSkills);
+  }
+  /** 場所の有無だけを調べる。使う設定のときは、本文を読む前に出所IDを保存する。 */
+  private async detectProject(): Promise<void> {
+    if (!this.project) return;
+    const found = vscode.workspace.isTrusted ? await detectProjectReferences((vscode.workspace.workspaceFolders ?? [])
+      .filter(folder => folder.uri.scheme === "file").map(folder => ({ name: folder.name, path: folder.uri.fsPath })), this.excluded()) : [];
+    if (this.disposed) return;
+    this.projectLocations = found;
+    if (this.project.access === "off") return;
+    found.forEach(location => this.project!.toSource(location));
+    await this.project.flush();
+  }
+  private scheduleDetection(): void {
+    if (this.detectionTimer) clearTimeout(this.detectionTimer);
+    this.detectionTimer = setTimeout(() => { void this.detectProject().then(() => { if (!this.disposed) this.changed(); }, () => {}); }, 600);
   }
   public invalidate(): void { this.revision++; this.dirty = true; this.documents = []; this.changed(); }
   private schedule(): void {
@@ -337,6 +427,17 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
   private installWatchers(): void {
     this.watchers.splice(0).forEach(watcher => watcher.dispose());
     if (!vscode.workspace.isTrusted) return;
+    for (const folder of this.project ? vscode.workspace.workspaceFolders ?? [] : []) {
+      if (folder.uri.scheme !== "file") continue;
+      const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, PROJECT_REFERENCE_WATCH_GLOB));
+      const changed = (target: vscode.Uri, structural: boolean) => {
+        if (!structural && !isReferenceTextPath(target.fsPath)) return;
+        // 使わない設定の間は本文を読んでいないので、進行中の相談を無効にせず、場所の有無だけを調べ直す。
+        if (this.project?.access === "off") { if (structural) this.scheduleDetection(); return; }
+        this.invalidate(); this.schedule();
+      };
+      this.watchers.push(watcher, watcher.onDidChange(uri => changed(uri, false)), watcher.onDidCreate(uri => changed(uri, true)), watcher.onDidDelete(uri => changed(uri, true)));
+    }
     for (const source of this.registry.list().filter(source => source.enabled)) {
       try {
         const uri = vscode.Uri.parse(source.uri);
@@ -366,6 +467,7 @@ export class AdditionalContextCoordinator implements vscode.Disposable {
   public dispose(): void {
     this.disposed = true;
     if (this.timer) clearTimeout(this.timer);
+    if (this.detectionTimer) clearTimeout(this.detectionTimer);
     [...this.watchers, ...this.listeners].forEach(item => item.dispose());
     this.documents = [];
     this.relatedWatchPaths.clear();

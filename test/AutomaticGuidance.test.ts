@@ -245,7 +245,7 @@ test("one request waits for locked permissions once, and an unreadable record is
     feedbackStore: { refresh: async () => {}, getTendencySummary: () => undefined },
     knowledgeStore: { get permissionsReadable() { return readable; }, isReferenceSourceRevoked: isRevoked, findReusable: () => [],
       refresh: async () => { refreshes++; if (!readable) throw new Error("busy"); } },
-    referenceContext: { revision: 1, conversationId: undefined, sources: () => [source()], catalog: async (...args: unknown[]) => { await (args[5] as () => Promise<void>)(); return []; },
+    referenceContext: { revision: 1, conversationId: undefined, sources: () => [source()], isDeclaredExternal: (id: string) => protect.isDeclaredExternal(id), catalog: async (...args: unknown[]) => { await (args[5] as () => Promise<void>)(); return []; },
       protectHistory: (entries: never, _sources: unknown, confirmedOnly: boolean) => protect.protectHistory(entries, [source() as never], confirmedOnly),
       resolve: async () => [{ ...localOnlyReference(), sourceId: "source", localOnly: isRevoked() !== false || sourceLocalOnly }], validate: async () => {} }
   });

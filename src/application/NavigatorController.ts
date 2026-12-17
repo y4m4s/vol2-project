@@ -1308,6 +1308,7 @@ export class NavigatorController implements vscode.Disposable {
         case "openContextDocument": await this.referenceContext.openDocument(action.id); break;
         case "refreshContextSources": this.referenceContext.invalidate(); await this.referenceContext.refresh(); break;
         case "importContextSources": await this.referenceContext.importLegacy(); break;
+        case "configureProjectReferences": await this.referenceContext.configureProject(); break;
       }
       await this.persistActiveContextSources();
     } finally {
@@ -2557,7 +2558,7 @@ export class NavigatorController implements vscode.Disposable {
       return `${message} ナレッジDBの正本を読み込めないため、添付の送信許可を確認できません。コマンド「NaviCom: ナレッジDBをバックアップから復元」で復元できます。`;
     }
     if (this.knowledgeStore.permissionsReadable && sourceIds.some(id => this.knowledgeStore.isReferenceSourceRevoked(id) === undefined)) {
-      return `${message} ナレッジDBをバックアップから復元したため、添付の外部送信の許可を確認し直す必要があります。添付の利用設定で「外部AIへの送信を許可」を選び直してください。`;
+      return `${message} ナレッジDBをバックアップから復元したため、添付の外部送信の許可を確認し直す必要があります。添付（またはプロジェクトの規約）の利用設定で「外部AIへの送信を許可」を選び直してください。`;
     }
     return message;
   }
@@ -2616,7 +2617,7 @@ export class NavigatorController implements vscode.Disposable {
   /** ローカル限定の理由が、取り消しの記録を読めないことだけの添付か（添付自身の設定は外部送信可） */
   private isRestrictedOnlyByUnreadablePermission(sourceId?: string): boolean {
     return Boolean(sourceId) && this.knowledgeStore.isReferenceSourceRevoked(sourceId!) === undefined &&
-      this.referenceContext?.sources().some(source => source.id === sourceId && !source.localOnly) === true;
+      this.referenceContext?.isDeclaredExternal(sourceId!) === true;
   }
 
   private protectReferenceHistory(entries: ConversationEntry[], streamId = this.sessionStore.getState().activeConversationStreamId,

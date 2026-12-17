@@ -9,7 +9,10 @@ export type ReferenceAction =
   | { type: "selectContextDocuments"; id: string }
   | { type: "openContextDocument"; id: string }
   | { type: "refreshContextSources" }
-  | { type: "importContextSources" };
+  | { type: "importContextSources" }
+  | { type: "configureProjectReferences" };
+/** off: 使わない / local: このPC上のLLMだけ / external: 外部AIへの送信も許可 */
+export type ProjectReferenceAccess = "off" | "local" | "external";
 export interface ContextSource {
   id: string;
   uri: string;
@@ -62,7 +65,13 @@ export interface ContextSourceView {
   errors: string[];
   documents: { id: string; path: string; title: string; description?: string; selected: boolean }[];
 }
+export interface ProjectReferenceView {
+  access: ProjectReferenceAccess;
+  /** 見つかった場所。許可する前はパスだけで、本文は読んでいない */
+  items: (ContextSourceView & { path: string })[];
+}
 export interface ReferenceContextView {
+  project?: ProjectReferenceView;
   legacyAvailable?: boolean;
   workspaceAvailable?: boolean;
   revision: number;

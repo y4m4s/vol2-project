@@ -17,6 +17,7 @@ import { RequestPlanner } from "./services/RequestPlanner";
 import { SettingsService } from "./services/SettingsService";
 import { LearningProfileService } from "./services/LearningProfileService";
 import { ContextSourceRegistry } from "./services/ContextSourceRegistry";
+import { ProjectReferenceRegistry } from "./services/ProjectReferences";
 import { AdditionalContextCoordinator } from "./application/coordinators/AdditionalContextCoordinator";
 import { UsageMeter } from "./services/UsageMeter";
 import {
@@ -49,7 +50,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const knowledgeStore = new KnowledgeStore(context.globalStorageUri);
   const referenceContext = new AdditionalContextCoordinator(new ContextSourceRegistry(context.workspaceState, context.globalState),
     () => controller.onReferencesChanged(), () => settingsService.getSettings().excludedGlobs,
-    { isRevoked: id => knowledgeStore.isReferenceSourceRevoked(id), set: (id, revoked) => knowledgeStore.setReferenceSourceRevoked(id, revoked) });
+    { isRevoked: id => knowledgeStore.isReferenceSourceRevoked(id), set: (id, revoked) => knowledgeStore.setReferenceSourceRevoked(id, revoked) },
+    new ProjectReferenceRegistry(context.workspaceState));
   const controller = new NavigatorController(
     contextCollector,
     connectionService,

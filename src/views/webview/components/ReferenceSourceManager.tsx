@@ -1,5 +1,6 @@
 import { useId, useState } from "react";
 import { useApp } from "../state/AppContext";
+import { ProjectReferences } from "./ProjectReferences";
 
 const statuses = { ready: "更新済み", scanning: "更新中", error: "確認が必要", disabled: "無効", restricted: "信頼待ち" };
 
@@ -18,6 +19,7 @@ export function ReferenceSourceManager({ disabled }: { disabled: boolean }) {
 
   return <section className="reference-source-manager" aria-label="添付">
     {!references.trusted && <small role="status">ワークスペースの信頼が必要です</small>}
+    {references.project && <ProjectReferences project={references.project} disabled={unavailable} />}
     {references.sources.map(item => {
       const selected = item.documents.filter(doc => doc.selected);
       const withheld = item.source.enabled && references.trusted && item.source.localOnly &&

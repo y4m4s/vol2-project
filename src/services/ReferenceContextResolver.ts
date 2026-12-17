@@ -46,7 +46,8 @@ export function matchesReferenceScope(source: ContextSource, language: string | 
 }
 
 export function resolveReferenceContext(sources: readonly ContextSource[], documents: readonly ReferenceDocument[], context: GuidanceContext,
-  question: string, activeRelativePath: string, activeRoot?: string, preferredDocumentIds: readonly string[] = [], searchQueries: readonly string[] = []): ReferenceExcerpt[] {
+  question: string, activeRelativePath: string, activeRoot?: string, preferredDocumentIds: readonly string[] = [], searchQueries: readonly string[] = [],
+  optionalLimit = 5): ReferenceExcerpt[] {
   // Each bounded AI query gets its own extraction budget, independent of long questions or task text.
   const primary = [...new Set([...searchQueries.flatMap(referenceQueryTerms), ...referenceQueryTerms(`${question}\n${context.additionalContext ?? ""}`)])];
   const secondary = referenceQueryTerms(`${context.activeFileLanguage ?? ""}\n${context.selectedText ?? context.activeFileExcerpt?.slice(0, 2000) ?? ""}\n${context.diagnosticsSummary.map(d => d.message).join("\n")}`);
@@ -81,13 +82,13 @@ export function resolveReferenceContext(sources: readonly ContextSource[], docum
   const selected: ReferenceExcerpt[] = ranked.filter(item => item.excerpt.required).map(item => item.excerpt);
   const represented = new Set(selected.map(item => `${item.sourceId}\0${item.path}`));
   for (const { excerpt } of ranked) {
-    if (selected.filter(item => !item.required).length >= 5) break;
+    if (selected.filter(item => !item.required).length >= optionalLimit) break;
     const key = `${excerpt.sourceId}\0${excerpt.path}`;
     if (represented.has(key)) continue;
     selected.push(excerpt); represented.add(key);
   }
   for (const { excerpt } of ranked) {
-    if (selected.filter(item => !item.required).length >= 5) break;
+    if (selected.filter(item => !item.required).length >= optionalLimit) break;
     if (!selected.some(item => item.id === excerpt.id)) selected.push(excerpt);
   }
   for (const skill of [...selected].filter(item => item.kind === "skill")) {
@@ -111,7 +112,7 @@ export function resolveReferenceContext(sources: readonly ContextSource[], docum
       return { linked, best };
     }).sort((a, b) => (b.best?.score ?? 0) - (a.best?.score ?? 0) || a.linked.relativePath.localeCompare(b.linked.relativePath));
     for (const { linked, best } of candidates) {
-      if (selected.filter(item => !item.required).length >= 8) break;
+      if (selected.filter(item => !item.required).length >= optionalLimit + 3) break;
       const resourcePath = `${source.label}/${linked.relativePath}`;
       if (selected.some(item => item.sourceId === linked.sourceId && item.path === resourcePath)) continue;
       const chunk = best?.chunk;

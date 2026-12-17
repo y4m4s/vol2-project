@@ -32,7 +32,8 @@ export function ChatInputComposer({ resetKey }: ChatInputComposerProps) {
   const isComposingRef = useRef(false);
   const textareaRef = useAutoResizeTextarea(inputText);
   const activeAdditionalContext = viewModel?.activeAdditionalContext ?? "";
-  const hasAdditionalContext = additionalContextDraft.trim().length > 0 || Boolean(viewModel?.referenceContext?.sources.some(item => item.source.enabled));
+  const hasAdditionalContext = additionalContextDraft.trim().length > 0 || Boolean(viewModel?.referenceContext?.sources.some(item => item.source.enabled)) ||
+    (viewModel?.referenceContext?.project?.access ?? "off") !== "off";
 
   useEffect(() => {
     setInputText("");

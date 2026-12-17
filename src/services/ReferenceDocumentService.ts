@@ -17,7 +17,7 @@ export function isInsideReferenceRoot(candidate: string, root: string): boolean 
 }
 
 /** Explicit Skill links can bypass directory traversal; inspect every path component. */
-async function rejectLinkedReferencePath(candidate: string, root: string): Promise<void> {
+export async function rejectLinkedReferencePath(candidate: string, root: string): Promise<void> {
   if (!isInsideReferenceRoot(candidate, root)) throw new Error("範囲外の参照です。");
   let current = root;
   for (const part of path.relative(root, candidate).split(path.sep).filter(Boolean)) {

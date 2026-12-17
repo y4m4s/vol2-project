@@ -23,6 +23,7 @@
     "test/ReferenceRetrieval.test.ts",
     "test/ReferenceKnowledge.test.ts",
     "test/AdditionalContextCoordinator.test.ts",
+    "test/ProjectReferences.test.ts",
     "test/ReferenceContext.test.ts",
     "test/NavigatorViewProvider.test.ts",
     "test/ActiveFileContext.test.ts",

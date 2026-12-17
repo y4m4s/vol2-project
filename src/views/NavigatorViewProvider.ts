@@ -54,6 +54,7 @@ export class NavigatorViewProvider implements vscode.WebviewViewProvider, vscode
           case "openContextDocument":
           case "refreshContextSources":
           case "importContextSources":
+          case "configureProjectReferences":
             await this.controller.manageReferenceContext(message);
             return;
           case "ready":

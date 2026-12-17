@@ -134,6 +134,7 @@ export function parseWebviewMessage(value: unknown): WebviewToExtension | undefi
       return isBoundedString(value.id, 1, 200) && typeof value.enabled === "boolean" ? value as WebviewToExtension : undefined;
     case "refreshContextSources":
     case "importContextSources":
+    case "configureProjectReferences":
       return { type: value.type };
     case "setConversationRouting":
       return (value.mode === undefined || ["manual", "automatic"].includes(String(value.mode))) &&

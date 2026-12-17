@@ -1173,6 +1173,8 @@ body.vscode-high-contrast .provider-logo-theme-pair .provider-logo-theme-white {
 .reference-source-manager .reference-attachment-remove { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 24px; width: 24px; height: 24px; padding: 0; border-color: transparent; background: transparent; color: var(--vscode-descriptionForeground); font-size: 17px; }
 .reference-source-manager .reference-attachment-remove:hover:not(:disabled) { background: var(--vscode-toolbar-hoverBackground); color: var(--vscode-foreground); }
 .reference-source-heading:last-child { margin: 8px 0 0; }
+.project-references { border-top: 0; padding-top: 0; }
+.project-reference-location { margin-top: 8px; }
 .reference-source-manager button:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
 
 .additional-context-head {
